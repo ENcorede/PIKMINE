@@ -127,7 +127,7 @@ EM = {
     "promo": ("5377599075237502153", "🎟"),
     "help": ("5373098009640836781", "❓"),
     "home": ("5195140682590722632", "🏠"),
-    "other": ("5388911048432562954", "📦"),
+    "other": ("5766994197705921104", "📦"),
     "craft": ("5282952435713728185", "⚗️"),
     "hg": ("6071317996704370355", "⏳"),
 }
@@ -156,7 +156,12 @@ def render(rows, premium=None):
             kw = {}
             text = b["t"]
             emo = b["e"]
-            if emo in EM:
+            if isinstance(emo, tuple):
+                if premium:
+                    kw["icon_custom_emoji_id"] = emo[0]
+                else:
+                    text = f"{emo[1]} {text}"
+            elif emo in EM:
                 if premium:
                     kw["icon_custom_emoji_id"] = EM[emo][0]
                 else:
@@ -390,7 +395,8 @@ for _i, (_n, _p, _s, _c, _ub, _ul) in enumerate(CARDS_RAW, start=1):
     _power = _p / (_payback * _ev * 1.5 * CUR_BASE[_s]) * (CD_BY_CAT[_cat] / 60)
     CARDS[_i] = dict(id=_i, name=_n, price=_p, sym=_s, chance=_ch, ub=_ub,
                      g=(_ul / _ub) ** (1 / 8), power=round(_power, 8), legend=_i >= 27,
-                     cat=_cat, cd=CD_BY_CAT[_cat], craft=False, grade=0, fx={})
+                     cat=_cat, cd=CD_BY_CAT[_cat], craft=False, grade=0, fx={},
+                     syms=[_s], pw={_s: round(_power, 8)}, shop=True, shop_cat=_cat, emoji=None)
 
 for _t, _id, _n, _s, _c, _cd, _fx in CRAFT_RAW:
     _cfg = CRAFT_TIERS[_t]
@@ -399,7 +405,8 @@ for _t, _id, _n, _s, _c, _cd, _fx in CRAFT_RAW:
     _power = _cfg["eq"] / (_cfg["payback"] * _ev * 1.5 * CUR_BASE[_s]) * (_cd / 60)
     CARDS[_id] = dict(id=_id, name=_n, price=_cfg["eq"], sym=_s, chance=_ch, ub=int(_cfg["eq"] * 0.11),
                       g=10 ** (1 / 8), power=round(_power, 8), legend=(_t == 3), cat=4, cd=_cd,
-                      craft=True, grade=_t, fx=dict(_fx))
+                      craft=True, grade=_t, fx=dict(_fx),
+                      syms=[_s], pw={_s: round(_power, 8)}, shop=False, shop_cat=None, emoji=None)
 SHOP_CARDS = len(CARDS_RAW)
 
 
@@ -465,8 +472,8 @@ def card_chance(c, lvl):
     return min(0.95, max(0.05, c["chance"] + 0.03 * (lvl - 1) + c["fx"].get("chance", 0)))
 
 
-def cpower(c, tier):
-    return c["power"] * tier_mult(tier)
+def cpower(c, tier, sym=None):
+    return c["pw"][sym or c["sym"]] * tier_mult(tier)
 
 
 def card_cd(c, tier=0):
@@ -514,7 +521,8 @@ def quests_of(day):
 db = sqlite3.connect(DB_PATH, check_same_thread=False)
 db.row_factory = sqlite3.Row
 TABLES = ["users", "user_cards", "balances", "rates", "promos", "promo_used", "meta",
-          "broadcasts", "bc_msgs", "captcha", "unban_requests", "quests"]
+          "broadcasts", "bc_msgs", "captcha", "unban_requests", "quests",
+          "custom_cards", "seasons", "sp_users", "sp_claims"]
 
 # миграции для уже существующих баз
 MIGRATIONS = [
@@ -568,6 +576,13 @@ def init_db():
     CREATE TABLE IF NOT EXISTS unban_requests(uid INTEGER PRIMARY KEY, status TEXT, created INTEGER);
     CREATE TABLE IF NOT EXISTS quests(uid INTEGER, day INTEGER, qid TEXT, progress INTEGER DEFAULT 0,
         claimed INTEGER DEFAULT 0, PRIMARY KEY(uid, day, qid));
+    CREATE TABLE IF NOT EXISTS custom_cards(id INTEGER PRIMARY KEY, data TEXT);
+    CREATE TABLE IF NOT EXISTS seasons(sid INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, t_start REAL, t_end REAL,
+        status TEXT DEFAULT 'active', cfg TEXT);
+    CREATE TABLE IF NOT EXISTS sp_users(sid INTEGER, uid INTEGER, points INTEGER DEFAULT 0, premium INTEGER DEFAULT 0,
+        PRIMARY KEY(sid, uid));
+    CREATE TABLE IF NOT EXISTS sp_claims(sid INTEGER, uid INTEGER, level INTEGER, track TEXT,
+        PRIMARY KEY(sid, uid, level, track));
     """)
     for stmt in MIGRATIONS:
         try:
@@ -729,6 +744,8 @@ def do_unpause():
         ts = meta_get("rates_ts")
         if ts:
             meta_set("rates_ts", float(ts) + delta)
+        x("UPDATE seasons SET t_end=t_end+? WHERE t_end>?", (delta, at))
+        season_invalidate()
     meta_set("paused", "0")
     meta_set("paused_at", "0")
     meta_set("hb", time.time())
@@ -820,8 +837,8 @@ def card_income(c, lvl, tier, bonus):
     lo, hi = unit_range(lvl)
     ch = card_chance(c, lvl)
     ev = ch * (1 + 2 * fx.get("crit", 0)) + (1 - ch) * fx.get("fail", FAIL_SHARE)
-    per_cycle = ((lo + hi) / 2 * cpower(c, tier) * (1 + bonus) * fx.get("yield", 1.0) * ev
-                 * rate(c["sym"]) * (1 + fx.get("gold", 0)))
+    val = sum(cpower(c, tier, sy) * rate(sy) for sy in c["syms"])
+    per_cycle = (lo + hi) / 2 * (1 + bonus) * fx.get("yield", 1.0) * ev * val * (1 + fx.get("gold", 0))
     return per_cycle * 60 / card_cd(c, tier)
 
 
@@ -832,19 +849,24 @@ def mine_card(uid, cid, u, auto=False):
     fx = c["fx"]
     lvl, tier = row["level"], row["tier"] or 0
     lo, hi = unit_range(lvl)
-    full = random.randint(lo, hi) * cpower(c, tier) * (1 + p_bonus(u)) * fx.get("yield", 1.0)
+    base = random.randint(lo, hi) * (1 + p_bonus(u)) * fx.get("yield", 1.0)
     ok = random.random() < card_chance(c, lvl)
     crit = bool(ok and random.random() < fx.get("crit", 0))
-    if crit:
-        full *= 3
-    got = floor4(full if ok else full * fx.get("fail", FAIL_SHARE))
-    price = rate(c["sym"])
-    gold = int(got * price * fx.get("gold", 0))
+    mult = 3 if crit else 1
+    part = 1 if ok else fx.get("fail", FAIL_SHARE)
+    gots, value, gold = [], 0.0, 0
+    for sy in c["syms"]:
+        full = base * cpower(c, tier, sy) * mult
+        got = floor4(full * part)
+        price = rate(sy)
+        gots.append((sy, got))
+        value += full * price
+        gold += int(got * price * fx.get("gold", 0))
+        add_bal(uid, sy, got)
     if auto and tier < ASC_XP_TIER:
         xp = 0
     else:
-        xp = max(1, int(full * price / 10 * fx.get("xp", 1.0)))
-    add_bal(uid, c["sym"], got)
+        xp = max(1, int(value / 10 * fx.get("xp", 1.0)))
     drops = []
     if not fx.get("nodrop"):
         dm = fx.get("drop", 1.0)
@@ -857,12 +879,19 @@ def mine_card(uid, cid, u, auto=False):
       (xp, xp, gold, time.time() + card_cd(c, tier), uid))
     if not auto:
         qprog(uid, "mine", 1)
-    return dict(ok=ok, got=got, xp=xp, gold=gold, crit=crit, sym=c["sym"], name=c["name"], drops=drops)
+    bp = 0
+    se = get_season()
+    if se:
+        bp = _rr(card_points(se["cfg"], cid, auto, tier))
+        if bp:
+            add_bp(uid, se["sid"], bp)
+    return dict(ok=ok, got=gots[0][1], gots=gots, xp=xp, gold=gold, crit=crit, sym=c["syms"][0],
+                name=c["name"], drops=drops, bp=bp)
 
 
 def result_block(r):
     head = (f"{e('ok')} <b>Успех!</b>" if r["ok"] else f"{e('fail')} <b>Неудача</b> — часть награды выдана")
-    s = f"{head}\n{e(r['sym'])} +<b>{fu(r['got'])}</b> {r['sym']}"
+    s = f"{head}\n" + "\n".join(f"{e(sy)} +<b>{fu(g)}</b> {sy}" for sy, g in r["gots"])
     if r.get("crit"):
         s += "\n💥 <b>Крит!</b> Тройная добыча"
     if r.get("gold"):
@@ -871,6 +900,10 @@ def result_block(r):
         s += f"\n{e('xp')} +{r['xp']} XP"
     if r["drops"]:
         s += "\n🎁 Редкая находка: " + ", ".join(f"{e(d)} <b>{d}</b>" for d in r["drops"])
+    if r.get("bp"):
+        se = get_season()
+        if se:
+            s += f"\n{bp_icon(se['cfg'])} +{r['bp']} {esc(se['cfg']['bpname'])}"
     return s
 
 
@@ -880,7 +913,7 @@ def active_line(uid):
         return f"{e('miner')} Активная карта: <b>не выбрана</b>"
     c = CARDS[row["card_id"]]
     return (f"{e('miner')} <b>{c['name']}</b> · Lv{row['level']} · "
-            f"{e(c['sym'])} {c['sym']} · {cd_text(c['id'], row['tier'] or 0)}")
+            f"{syms_short(c)} · {cd_text(c['id'], row['tier'] or 0)}")
 
 
 def mining_text(uid, result=None):
@@ -980,13 +1013,14 @@ def main_menu(uid):
             f"{e('coin')} Монеты: <b>{num(u['coins'])}</b>\n"
             f"{e('shard')} Осколки: <b>{num(u['shards'])}</b>\n"
             f"{e('xp')} XP: <b>{num(u['xp'])}</b> · уровень: <b>{lvl}</b>\n\n"
-            f"{active_line(uid)}\n{cd_line(uid)}{gift}")
-    rows = [[B("Майнить", "mine", "pick", "success"), B("Обновить", "menu", "🔄", "primary")],
-            [B("Мои карты", "ol:c:0", "miner", "primary"), B("Магазин", "shop", "coin", "success")],
-            [B("Улучшения", "ol:u:0", "up", "primary"), B("Инвентарь", "inv", "inv", "primary")],
-            [B("Бонусы", "bonus", "bonus", "success"), B("Прочее", "oth", "other", "primary")],
-            [B("Донат", "don", "shard"), B("Профиль", "profile", "xp")],
-            [B("Промокод", "promo", "promo"), B("Помощь", "help", "help")]]
+            f"{active_line(uid)}\n{cd_line(uid)}{gift}{season_line()}")
+    rows = [[B("Майнить", "mine", "pick", "success"), B("Мои карты", "ol:c:0", "miner", "success")],
+            [B("Магазин", "shop", "coin", "primary"), B("Крафт", "craft", "craft", "primary")],
+            [B("Профиль", "profile", "xp", "primary"), B("Инвентарь", "inv", "inv", "primary")],
+            [B("Бонусы", "bonus", "bonus", "success"), B("Донат", "don", "shard", "success")],
+            [B("Промокод", "promo", "promo", "primary"), B("Помощь", "help", "help", "primary")],
+            [B("Лидерборд", "top", "🏆")],
+            [B("Другое", "oth", "other")]]
     return text, rows
 
 
@@ -1200,8 +1234,8 @@ def owned_screen(uid, page, mode):
     cards = q("SELECT card_id, level, tier FROM user_cards WHERE uid=? ORDER BY card_id", (uid,))
     title = "Мои карты" if mode == "c" else "Улучшения"
     if not cards:
-        return (f"{e('miner')} <b>{title}</b>\n\nУ вас пока нет карт.",
-                [[B("Магазин", "shop", "coin", "success"), BACK("menu")]])
+        return (f"{e('miner')} <b>{title}</b>\n\nУ вас пока нет карт. Их можно купить в магазине (кнопка в меню).",
+                [[BACK("menu")]])
     pages = max(1, math.ceil(len(cards) / PAGE_CARDS))
     page = min(max(page, 0), pages - 1)
     chunk = cards[page * PAGE_CARDS:(page + 1) * PAGE_CARDS]
@@ -1217,7 +1251,7 @@ def owned_screen(uid, page, mode):
         if mode == "c":
             mark = e("ok") + " " if active else ""
             tag = f" · ✨{tier}" if tier else ""
-            lines.append(f"{mark}<b>{c['name']}</b>{craft} · Lv{lvl}/{MAX_LEVEL}{tag} · {e(c['sym'])} {c['sym']} · "
+            lines.append(f"{mark}<b>{c['name']}</b>{craft} · Lv{lvl}/{MAX_LEVEL}{tag} · {syms_short(c)} · "
                          f"≈{fu(card_income(c, lvl, tier, p_bonus(u)))}/мин")
         elif lvl < MAX_LEVEL:
             co, xp, _ = upg_cost(c, lvl)
@@ -1227,12 +1261,12 @@ def owned_screen(uid, page, mode):
         else:
             lines.append(f"<b>{c['name']}</b>{craft} · {e('ok')} максимум")
         style = ("success" if active else None) if mode == "c" else None
-        emo = ("ok" if active else c["sym"]) if mode == "c" else c["sym"]
+        emo = ("ok" if active else cbtn_emo(c)) if mode == "c" else cbtn_emo(c)
         rows.append([B(f"{c['name']} · Lv{lvl}", f"card:{c['id']}:{mode}", emo, style)])
     if pages > 1:
         rows.append([B("‹", f"ol:{mode}:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
                      B("›", f"ol:{mode}:{(page + 1) % pages}")])
-    rows.append([B("Магазин", "shop", "coin", "success"), BACK("menu")])
+    rows.append([BACK("menu")])
     lines.append(f"\n{e('coin')} {num(u['coins'])} · {e('xp')} {num(u['xp'])} · {e('shard')} {num(u['shards'])}")
     return "\n".join(lines), rows
 
@@ -1243,12 +1277,12 @@ def card_screen(uid, cid, mode):
     row = owned(uid, cid)
     bonus = p_bonus(u)
     craft = " ⚗️ <i>крафт</i>" if c["craft"] else ""
-    header = f"{e('miner')} <b>{c['name']}</b>  <i>№{cid}</i>{craft}\n"
+    header = f"{cem(c)} <b>{c['name']}</b>  <i>№{cid}</i>{craft}\n"
     fxt = fx_block(c["fx"])
     fx_part = f"\n<b>Особенности:</b>\n{fxt}" if fxt else ""
     if not row:
         s = [header,
-             f"Майнит: {e(c['sym'])} <b>{c['sym']}</b>",
+             f"Майнит: <b>{syms_text(c)}</b>",
              f"Частота: <b>{cd_text(cid)}</b>",
              f"Шанс успеха: <b>{int(card_chance(c, 1) * 100)}%</b>"]
         if fx_part:
@@ -1256,26 +1290,37 @@ def card_screen(uid, cid, mode):
         if c["craft"]:
             s.append(f"\n{e('craft')} Эту карту можно получить только в крафте.")
             return "\n".join(s), [[B("Крафт", "craft", "craft", "primary"), BACK("menu")]]
+        if not c.get("shop", True):
+            s.append("\n🎁 Эта карта не продаётся — её можно получить только в награду.")
+            return "\n".join(s), [[BACK("ol:c:0")]]
         s += [f"\nЦена: {e('coin')} <b>{num(c['price'])}</b>", f"{e('coin')} Баланс: {num(u['coins'])}"]
         rows = [[B(f"Купить за {short(c['price'])}", f"buy:{cid}:{mode}", "coin",
-                     "success" if u["coins"] >= c["price"] else None), BACK(f"cat:{c['cat']}:0")]]
+                     "success" if u["coins"] >= c["price"] else None), BACK(f"cat:{c['shop_cat']}:0")]]
         return "\n".join(s), rows
 
     lvl, tier = row["level"], row["tier"] or 0
     lo, hi = unit_range(lvl)
     active = u["active_cid"] == cid
     mul = (1 + bonus) * c["fx"].get("yield", 1.0)
+    cyc = "; ".join(f"{fu(lo * cpower(c, tier, sy) * mul)}–{fu(hi * cpower(c, tier, sy) * mul)} {sy}"
+                    for sy in c["syms"])
     s = [header,
-         f"Майнит: {e(c['sym'])} <b>{c['sym']}</b>",
+         f"Майнит: <b>{syms_text(c)}</b>",
          f"Частота: <b>{cd_text(cid, tier)}</b>",
          f"Редкость: <b>{rarity_name(tier)}</b>",
          f"Уровень: <b>{lvl}/{MAX_LEVEL}</b>",
          f"Шанс успеха: <b>{int(card_chance(c, lvl) * 100)}%</b>",
-         f"За цикл: <b>{fu(lo * cpower(c, tier) * mul)}–{fu(hi * cpower(c, tier) * mul)}</b> {c['sym']}",
+         f"За цикл: <b>{cyc}</b>",
          f"Доход ≈ {e('coin')} <b>{fu(card_income(c, lvl, tier, bonus))}</b>/мин",
          f"Статус: {e('ok') + ' активна' if active else 'не активна'}"]
     if fx_part:
         s.append(fx_part)
+    se = get_season()
+    if se:
+        mp = card_points(se["cfg"], cid, False, tier)
+        ap = card_points(se["cfg"], cid, True, tier)
+        s.append(f"{bp_icon(se['cfg'])} Очки сезона: <b>{fpts(mp)}</b>/цикл · авто: "
+                 + (f"<b>{fpts(ap)}</b>" if ap else "нет"))
     if tier >= ASC_MANUAL_TIER:
         s.append("🔓 Можно майнить вручную во время авто-майнинга")
     if tier >= ASC_XP_TIER:
@@ -1305,8 +1350,8 @@ def card_screen(uid, cid, mode):
                        "success" if u["shards"] >= cost else "primary")])
     else:
         s.append(f"\n{e('ok')} Максимальный уровень и редкость")
-    back = {"s": f"cat:{c['cat']}:0", "c": "ol:c:0", "u": "ol:u:0"}[mode]
-    if c["craft"] and mode == "s":
+    back = {"s": f"cat:{c['shop_cat']}:0", "c": "ol:c:0", "u": "ol:u:0"}[mode]
+    if not c.get("shop", True) and mode == "s":
         back = "ol:c:0"
     rows.append([BACK(back)])
     return "\n".join(s), rows
@@ -1319,13 +1364,14 @@ def shop_screen(uid):
             f"{e('coin')} Баланс: <b>{num(u['coins'])}</b>")
     rows = []
     for i, (n, a, b) in enumerate(CATS):
-        got = sum(1 for k in range(a, b + 1) if k in have)
-        btn = B(f"{n} · {got}/{b - a + 1}", f"cat:{i}:0", None, "primary")
+        ids_ = cat_ids(i)
+        got = sum(1 for k in ids_ if k in have)
+        btn = B(f"{n} · {got}/{len(ids_)}", f"cat:{i}:0", None, "primary")
         if i % 2 == 0:
             rows.append([btn])
         else:
             rows[-1].append(btn)
-    rows.append([B("Монеты и осколки ⭐", "don", "coin", "success"), BACK("menu")])
+    rows.append([BACK("menu")])
     return text, rows
 
 
@@ -1333,7 +1379,7 @@ def cat_screen(uid, ci, page=0):
     u = get_user(uid)
     name, a, b = CATS[ci]
     have = {r["card_id"] for r in q("SELECT card_id FROM user_cards WHERE uid=?", (uid,))}
-    ids = list(range(a, b + 1))
+    ids = cat_ids(ci)
     pages = max(1, math.ceil(len(ids) / PAGE_CARDS))
     page = min(max(page, 0), pages - 1)
     chunk = ids[page * PAGE_CARDS:(page + 1) * PAGE_CARDS]
@@ -1342,9 +1388,9 @@ def cat_screen(uid, ci, page=0):
     for k in chunk:
         c = CARDS[k]
         mark = e("ok") if k in have else ""
-        lines.append(f"<b>{k}. {c['name']}</b> {mark}\n   {e('coin')} {short(c['price'])} · {e(c['sym'])} {c['sym']} · "
+        lines.append(f"<b>{k}. {c['name']}</b> {mark}\n   {e('coin')} {short(c['price'])} · {syms_short(c)} · "
                      f"шанс {int(c['chance'] * 100)}% · {cd_text(k)}")
-        rows.append([B(f"{c['name']} · {short(c['price'])}", f"card:{k}:s", "ok" if k in have else c["sym"],
+        rows.append([B(f"{c['name']} · {short(c['price'])}", f"card:{k}:s", "ok" if k in have else cbtn_emo(c),
                        "success" if (k not in have and u["coins"] >= c["price"]) else None)])
     if pages > 1:
         rows.append([B("‹", f"cat:{ci}:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
@@ -1494,12 +1540,13 @@ def do_sell(uid, sym, amount):
 
 # ════════════════════════════ ПРОЧЕЕ: КРАФТ, ТОП, НАСТРОЙКИ ════════════════════════════
 def other_screen(uid):
-    text = (f"{e('other')} <b>Прочее</b>\n\n"
-            f"{e('craft')} <b>Крафт</b> — уникальные карты из редких валют\n"
-            f"🏆 <b>Топ игроков</b> — рейтинг по опыту\n"
+    se = get_season()
+    sline = (f"{bp_icon(se['cfg'])} <b>Сезон</b> — «{esc(se['name'])}», осталось {fmt_dh(se['end'] - time.time())}\n"
+             if se else f"🎫 <b>Сезон</b> — сейчас нет активного\n")
+    text = (f"{e('other')} <b>Другое</b>\n\n{sline}"
             f"⚙️ <b>Настройки</b> — быстрый майнинг, уведомления")
-    rows = [[B("Крафт", "craft", "craft", "success")],
-            [B("Топ игроков", "top", "🏆", "primary"), B("Настройки", "stg", "⚙️")],
+    rows = [[B("Сезон и батл-пасс", "ssn", "🎫", "primary")],
+            [B("Настройки", "stg", "⚙️")],
             [BACK("menu")]]
     return text, rows
 
@@ -1530,7 +1577,7 @@ def top_screen(uid):
     u = get_user(uid)
     place = q1("SELECT COUNT(*)+1 n FROM users WHERE xp_total>?", (u["xp_total"],))["n"]
     lines.append(f"\nВаше место: <b>{place}</b>")
-    return "\n".join(lines), [[BACK("oth")]]
+    return "\n".join(lines), [[BACK("menu")]]
 
 
 # ── крафт ──
@@ -1555,7 +1602,7 @@ def craft_menu_screen(uid):
         lines.append(f"<b>{cfg['name']}</b> · {cfg['grade']} · {got}/{len(pool)}\n   {cost_text(cfg['cost'])}")
         rows.append([B(f"{cfg['name']} · {got}/{len(pool)}", f"cr:{t}:0", "craft", "primary")])
     lines.append("\nНедостающие валюты можно купить в «Инвентарь → Купить».")
-    rows.append([BACK("oth")])
+    rows.append([BACK("menu")])
     return "\n".join(lines), rows
 
 
@@ -1831,6 +1878,7 @@ class S(StatesGroup):
     a_bc_text = State()
     a_import = State()
     a_promo_new = State()
+    a_in = State()
 
 
 class Gate(BaseMiddleware):
@@ -2175,6 +2223,10 @@ async def h_precheckout(q_: PreCheckoutQuery):
     ok = True
     if p == "skip":
         ok = active_row(q_.from_user.id) is not None
+    elif p.startswith("pass:"):
+        se = get_season()
+        r_ = sp_row(se["sid"], q_.from_user.id) if se else None
+        ok = bool(se) and str(se["sid"]) == p.split(":")[1] and not (r_ and r_["premium"])
     await q_.answer(ok=ok, error_message=None if ok else "Карта не найдена")
 
 
@@ -2193,6 +2245,12 @@ async def h_paid(m: Message):
         text = f"{e('ok')} КД сброшен. Майнить можно прямо сейчас!"
         rows = [[B("Майнить", "mine", "pick", "success")]]
         schedule_menu_update(uid)
+    elif payload.startswith("pass:"):
+        se = get_season()
+        if se:
+            set_premium(uid, se["sid"])
+        text = f"{e('ok')} Премиум-пасс активирован! Заберите награды в «Другое → Сезон»."
+        rows = [[B("Открыть пасс", "ssn", "🎫", "success")]]
     elif payload.startswith("coins:"):
         cn = int(payload.split(":")[1])
         x("UPDATE users SET coins=coins+? WHERE uid=?", (cn, uid))
@@ -2243,8 +2301,8 @@ async def h_buy_card(ev: CallbackQuery):
     uid = ev.from_user.id
     c = CARDS[cid]
     u = get_user(uid)
-    if c["craft"]:
-        return await alert(ev, "Эту карту можно получить только в крафте")
+    if not c.get("shop", True):
+        return await alert(ev, "Эту карту нельзя купить — только в крафте или как награду")
     if owned(uid, cid):
         return await alert(ev, "Эта карта у вас уже есть")
     if u["coins"] < c["price"]:
@@ -2683,6 +2741,7 @@ def panel_screen():
             [B("Курсы", "a:rates", "up", "primary"), B("Выдать", "a:give", "coin", "success")],
             [B("Сбросы", "a:reset", "🔄", "danger"), B("Промокоды", "a:promo", "promo")],
             [B("Рассылка", "a:bc", "📢"), B("Рассылки", "a:bcl", "🗂")],
+            [B("Карты", "a:cards:0", "miner", "primary"), B("Сезоны", "a:sz", "🎫", "primary")],
             [B("База данных", "a:db", "🗄"), B("В меню игры", "menu_new", "pick")],
             [B("Заявки на разбан", "a:ub", "🚫", "primary")]]
     return text, rows
@@ -2891,7 +2950,7 @@ async def a_give(ev: CallbackQuery):
 async def a_gv(ev: CallbackQuery, state: FSMContext):
     kind = ev.data.split(":")[2]
     if kind == "card":
-        hint = ("Отправьте: <code>ID номер_карты</code> (1–30 — магазин, 101–120 — крафт). "
+        hint = ("Отправьте: <code>ID номер_карты</code> (1–30 — магазин, 101–120 — крафт, 1001+ — созданные вами). "
                 "Пример: <code>123456 5</code>")
     else:
         hint = ("Отправьте: <code>ID количество</code>. Вместо ID можно написать <code>all</code> — всем игрокам.\n"
@@ -3045,6 +3104,8 @@ async def a_dbi_do(m: Message, state: FSMContext):
         buf = io.BytesIO()
         await BOT.download(m.document, destination=buf)
         import_db(buf.getvalue())
+        load_custom_cards()
+        season_invalidate()
         n = q1("SELECT COUNT(*) n FROM users")["n"]
         await edit_prompt(data, f"{e('ok')} База импортирована. Игроков: <b>{n}</b>.", [[BACK("a:db")]])
     except Exception as ex:
@@ -3287,6 +3348,1221 @@ async def a_pd(ev: CallbackQuery):
     await show(ev, f"{e('ok')} Промокод <code>{esc(code)}</code> удалён.", [[BACK("a:promo")]])
 
 
+# ════════════════════════════ КАРТЫ: СОЗДАНИЕ, ЭМОДЗИ, УДАЛЕНИЕ ════════════════════════════
+BASE_CARDS = dict(CARDS)      # встроенные карты (до загрузки созданных админом)
+CUSTOM_FIRST_ID = 1001
+DRAFT = {}                    # черновики создаваемых карт по id админа
+SHOP_CAT_NAMES = [n for n, _, _ in CATS]
+FX_KEYS = {"yield": (0.1, 5), "chance": (-0.5, 0.5), "xp": (0.1, 5), "crit": (0, 1),
+           "gold": (0, 2), "drop": (0, 10), "fail": (0, 1)}
+
+
+def cem(c):
+    """Эмодзи карты: уникальное (если задано) или стандартное."""
+    if c.get("emoji"):
+        return f'<tg-emoji emoji-id="{c["emoji"]}">⛏</tg-emoji>'
+    return e("miner")
+
+
+def cbtn_emo(c):
+    """Иконка кнопки карты: уникальная или эмодзи добываемой валюты."""
+    return (c["emoji"], "⛏") if c.get("emoji") else c["sym"]
+
+
+def syms_text(c):
+    return " + ".join(f"{e(s)} {s}" for s in c["syms"])
+
+
+def syms_short(c):
+    return "".join(e(s) for s in c["syms"]) + " " + "/".join(c["syms"])
+
+
+def cat_ids(ci):
+    """Карты категории магазина: встроенные + созданные админом."""
+    _, a, b = CATS[ci]
+    ids = [k for k in range(a, b + 1) if k in CARDS]
+    ids += sorted(k for k, c in CARDS.items() if c.get("custom") and c.get("shop_cat") == ci)
+    return ids
+
+
+def make_custom(cid, d):
+    syms = [s for s in d.get("syms", []) if s in CUR_BASE] or ["DOGS"]
+    price = max(1, int(d["price"]))
+    ch = min(0.95, max(0.05, float(d["chance"]) / 100))
+    cd = max(1.0, float(d["cd"]))
+    payback = max(10.0, float(d.get("payback", 1000)))
+    ev = ch + (1 - ch) * FAIL_SHARE
+    pw = {s: round(price / (payback * ev * 1.5 * CUR_BASE[s] * len(syms)) * (cd / 60), 8) for s in syms}
+    sc = d.get("shop_cat")
+    return dict(id=cid, name=str(d["name"])[:24], price=price, sym=syms[0], syms=syms, pw=pw, chance=ch,
+                ub=max(100, int(price * 0.11)), g=10 ** (1 / 8), power=pw[syms[0]], legend=False,
+                cat=sc if sc is not None else 1, cd=cd, craft=False, grade=0, fx=dict(d.get("fx") or {}),
+                shop=sc is not None, shop_cat=sc, emoji=str(d.get("emoji") or "") or None, custom=True,
+                payback=payback)
+
+
+def load_custom_cards():
+    """Собирает CARDS заново: встроенные − удалённые + созданные админом. Лишние карты у игроков убираются."""
+    CARDS.clear()
+    CARDS.update(BASE_CARDS)
+    try:
+        gone = json.loads(meta_get("del_base", "[]") or "[]")
+    except ValueError:
+        gone = []
+    for cid in gone:
+        CARDS.pop(int(cid), None)
+    for r in q("SELECT id, data FROM custom_cards ORDER BY id"):
+        try:
+            CARDS[r["id"]] = make_custom(r["id"], json.loads(r["data"]))
+        except Exception:
+            log.exception("custom card %s", r["id"])
+    ids = list(CARDS)
+    x(f"DELETE FROM user_cards WHERE card_id NOT IN ({','.join('?' * len(ids))})", ids)
+
+
+def next_card_id():
+    r = q1("SELECT MAX(id) m FROM custom_cards")
+    return max(CUSTOM_FIRST_ID - 1, (r["m"] or 0)) + 1
+
+
+def new_draft():
+    return dict(name="", price=10000, syms=[], chance=65, cd=30, payback=1000, shop_cat=0, fx={}, emoji="")
+
+
+def delete_card(cid):
+    """Удаляет карту у всех. Владельцам возвращаются деньги (крафтовые — ресурсы крафта).
+    Возвращает (список владельцев, текст возврата)."""
+    c = CARDS.get(cid)
+    if not c:
+        return [], ""
+    owners = [r["uid"] for r in q("SELECT uid FROM user_cards WHERE card_id=?", (cid,))]
+    x("DELETE FROM user_cards WHERE card_id=?", (cid,))
+    for uid in owners:
+        if c["craft"]:
+            for s_, n_ in CRAFT_TIERS[c["grade"]]["cost"].items():
+                add_bal(uid, s_, n_)
+        else:
+            x("UPDATE users SET coins=coins+? WHERE uid=?", (c["price"], uid))
+        u = get_user(uid)
+        if u["active_cid"] == cid:
+            nxt = q1("SELECT card_id FROM user_cards WHERE uid=? ORDER BY card_id LIMIT 1", (uid,))
+            x("UPDATE users SET active_cid=? WHERE uid=?", (nxt["card_id"] if nxt else 0, uid))
+        if u["auto_cid"] == cid:
+            x("UPDATE users SET auto_cid=0, auto_until=0 WHERE uid=?", (uid,))
+        schedule_menu_update(uid)
+    if c.get("custom"):
+        x("DELETE FROM custom_cards WHERE id=?", (cid,))
+    else:
+        try:
+            gone = json.loads(meta_get("del_base", "[]") or "[]")
+        except ValueError:
+            gone = []
+        if cid not in gone:
+            gone.append(cid)
+        meta_set("del_base", json.dumps(gone))
+    CARDS.pop(cid, None)
+    purge_card_from_season(cid)
+    if c["craft"]:
+        refund = " + ".join(f"{e(s_)} {num(n_)}" for s_, n_ in CRAFT_TIERS[c["grade"]]["cost"].items())
+    else:
+        refund = f"{e('coin')} {num(c['price'])}"
+    return owners, refund
+
+
+# ════════════════════════════ СЕЗОН И БАТЛ-ПАСС: ЯДРО ════════════════════════════
+SEASON_CACHE = {"t": 0.0, "v": None}
+
+
+def default_cfg():
+    return dict(emoji="", bpname="Очки сезона", pph=60, auto_on=False, auto_pct=50, pc={}, levels=[],
+                paid=False, price=100, cur="stars", grant_on_end=True)
+
+
+def season_invalidate():
+    SEASON_CACHE["t"] = 0.0
+
+
+def season_from_row(r):
+    cfg = default_cfg()
+    try:
+        cfg.update(json.loads(r["cfg"] or "{}"))
+    except ValueError:
+        pass
+    return dict(sid=r["sid"], name=r["name"], start=r["t_start"], end=r["t_end"], cfg=cfg)
+
+
+def get_season():
+    now = time.time()
+    if now - SEASON_CACHE["t"] < 5:
+        return SEASON_CACHE["v"]
+    r = q1("SELECT * FROM seasons WHERE status='active' ORDER BY sid DESC LIMIT 1")
+    SEASON_CACHE["v"] = season_from_row(r) if r else None
+    SEASON_CACHE["t"] = now
+    return SEASON_CACHE["v"]
+
+
+def save_season(se):
+    x("UPDATE seasons SET name=?, t_end=?, cfg=? WHERE sid=?",
+      (se["name"], se["end"], json.dumps(se["cfg"], ensure_ascii=False), se["sid"]))
+    season_invalidate()
+
+
+def create_season(name, days):
+    now = time.time()
+    sid = x("INSERT INTO seasons(name,t_start,t_end,status,cfg) VALUES(?,?,?,?,?)",
+            (name, now, now + days * 86400, "active", json.dumps(default_cfg(), ensure_ascii=False))).lastrowid
+    season_invalidate()
+    return sid
+
+
+def bp_icon(cfg):
+    if cfg.get("emoji"):
+        return f'<tg-emoji emoji-id="{cfg["emoji"]}">🎫</tg-emoji>'
+    return "🎫"
+
+
+def bp_emo(cfg):
+    return (cfg["emoji"], "🎫") if cfg.get("emoji") else "🎫"
+
+
+def fmt_dh(sec):
+    d, rem = divmod(int(max(0, sec)), 86400)
+    h = rem // 3600
+    return f"{d} д {h} ч" if d else f"{h} ч {rem % 3600 // 60:02d} мин"
+
+
+def fpts(v):
+    return f"{float(v):.2f}".rstrip("0").rstrip(".") or "0"
+
+
+def season_line():
+    se = get_season()
+    if not se:
+        return ""
+    return f"\n{bp_icon(se['cfg'])} Сезон «{esc(se['name'])}» · осталось {fmt_dh(se['end'] - time.time())}"
+
+
+def _rr(v):
+    """Вероятностное округление: 0.3 очка = 30% шанс получить 1."""
+    f = math.floor(v)
+    return int(f + (1 if random.random() < v - f else 0))
+
+
+def card_points(cfg, cid, auto, tier=0):
+    """Ожидаемое число очков сезона за один цикл карты (ручной или авто-майнинг)."""
+    c = CARDS.get(cid)
+    if not c:
+        return 0.0
+    ov = cfg["pc"].get(str(cid))
+    if ov:
+        man, au = float(ov[0]), float(ov[1])
+    else:
+        man = cfg["pph"] * card_cd(c, tier) / 3600
+        au = man * cfg["auto_pct"] / 100
+    if auto:
+        return au if cfg["auto_on"] else 0.0
+    return man
+
+
+def sp_row(sid, uid):
+    return q1("SELECT * FROM sp_users WHERE sid=? AND uid=?", (sid, uid))
+
+
+def add_bp(uid, sid, n):
+    x("INSERT INTO sp_users(sid,uid,points,premium) VALUES(?,?,?,0) "
+      "ON CONFLICT(sid,uid) DO UPDATE SET points=points+?", (sid, uid, n, n))
+
+
+def set_premium(uid, sid):
+    x("INSERT INTO sp_users(sid,uid,points,premium) VALUES(?,?,0,1) "
+      "ON CONFLICT(sid,uid) DO UPDATE SET premium=1", (sid, uid))
+
+
+def sp_level(cfg, pts):
+    return sum(1 for lv in cfg["levels"] if lv["need"] <= pts)
+
+
+def purge_card_from_season(cid):
+    se = get_season()
+    if not se:
+        return
+    cfg = se["cfg"]
+    for lv in cfg["levels"]:
+        for tr in ("free", "paid"):
+            lv[tr] = [r for r in lv.get(tr, []) if not (r[0] == "card" and int(r[1]) == cid)]
+    cfg["pc"].pop(str(cid), None)
+    save_season(se)
+
+
+def parse_emoji_id(text):
+    t = text.strip()
+    if t in ("-", "0", ""):
+        return ""
+    if not t.isdigit() or not 5 <= len(t) <= 30:
+        raise ValueError("ID премиум-эмодзи — это число (обычно 19 цифр). Чтобы убрать — отправьте «-»")
+    return t
+
+
+def parse_rewards(s):
+    """'coins 500, shards 10, card 1001' → [[тип, кол-во], ...]. '-' — без награды."""
+    s = s.strip()
+    if s.lower() in ("", "-", "нет", "none"):
+        return []
+    out = []
+    for part in s.split(","):
+        bits = part.split()
+        if len(bits) != 2:
+            raise ValueError(f"Награда «{part.strip()}»: нужен формат «тип количество»")
+        k = bits[0].lower()
+        try:
+            a = float(bits[1].replace(",", "."))
+        except ValueError:
+            raise ValueError(f"Награда «{part.strip()}»: количество должно быть числом")
+        if a <= 0:
+            raise ValueError(f"Награда «{part.strip()}»: количество должно быть больше нуля")
+        if k in ("coins", "xp", "shards"):
+            a = int(a)
+        elif k == "card":
+            a = int(a)
+            if a not in CARDS:
+                raise ValueError(f"Карты с ID {a} нет")
+        elif k in CUR_LOWER:
+            k = CUR_LOWER[k]
+        else:
+            raise ValueError(f"Неизвестный тип «{bits[0]}». Можно: coins, xp, shards, card и валюты (BTC, ETH…)")
+        out.append([k, a])
+    return out
+
+
+def rew_text(rw):
+    if not rw:
+        return "—"
+    parts = []
+    for k, a in rw:
+        if k == "card":
+            c = CARDS.get(int(a))
+            parts.append(f"{cem(c)} {esc(c['name'])}" if c else "карта удалена")
+        else:
+            parts.append(reward_text(k, a))
+    return ", ".join(parts)
+
+
+def give_rewards(uid, rw):
+    out = []
+    for k, a in rw:
+        if k == "card":
+            cid = int(a)
+            c = CARDS.get(cid)
+            if not c:
+                continue
+            if owned(uid, cid):
+                x("UPDATE users SET coins=coins+? WHERE uid=?", (c["price"], uid))
+                out.append(f"{esc(c['name'])} уже есть — компенсация {e('coin')} {num(c['price'])}")
+            else:
+                x("INSERT INTO user_cards(uid,card_id,level,ready_at,tier) VALUES(?,?,1,0,0)", (uid, cid))
+                if not get_user(uid)["active_cid"]:
+                    x("UPDATE users SET active_cid=? WHERE uid=?", (cid, uid))
+                out.append(f"новая карта {cem(c)} <b>{esc(c['name'])}</b>")
+        else:
+            out.append(reward_text(k, a, uid))
+    return out
+
+
+def _pending(uid, se):
+    cfg, sid = se["cfg"], se["sid"]
+    row = sp_row(sid, uid)
+    pts = row["points"] if row else 0
+    prem = bool(row and row["premium"])
+    lvl = sp_level(cfg, pts)
+    done = {(r["level"], r["track"]) for r in q("SELECT level, track FROM sp_claims WHERE sid=? AND uid=?", (sid, uid))}
+    out = []
+    for i, lv in enumerate(cfg["levels"][:lvl], start=1):
+        if (i, "free") not in done and lv.get("free"):
+            out.append((i, "free", lv["free"]))
+        if prem and (i, "paid") not in done and lv.get("paid"):
+            out.append((i, "paid", lv["paid"]))
+    return out
+
+
+def claim_all(uid, se):
+    got = []
+    for i, tr, rw in _pending(uid, se):
+        x("INSERT OR IGNORE INTO sp_claims(sid,uid,level,track) VALUES(?,?,?,?)", (se["sid"], uid, i, tr))
+        got += give_rewards(uid, rw)
+    return got
+
+
+def finish_season(sid, grant):
+    """Завершает сезон: очки пропадают. grant=True — игрокам выдаются все заработанные награды."""
+    r = q1("SELECT * FROM seasons WHERE sid=?", (sid,))
+    if not r:
+        return []
+    se = season_from_row(r)
+    uids = [u_["uid"] for u_ in q("SELECT uid FROM sp_users WHERE sid=?", (sid,))]
+    if grant:
+        for uid in uids:
+            claim_all(uid, se)
+    x("DELETE FROM sp_claims WHERE sid=?", (sid,))
+    x("DELETE FROM sp_users WHERE sid=?", (sid,))
+    x("DELETE FROM seasons WHERE sid=?", (sid,))
+    season_invalidate()
+    return uids
+
+
+async def notify_end(uids, name, grant):
+    text = (f"🎫 Сезон «{esc(name)}» завершён. "
+            + ("Все заработанные награды выданы, очки сезона сгорели." if grant
+               else "Очки сезона сгорели, невыданные награды отменены."))
+    for uid in uids:
+        try:
+            await BOT.send_message(uid, text)
+        except Exception:
+            pass
+        await asyncio.sleep(0.05)
+
+
+async def season_loop():
+    while True:
+        try:
+            await asyncio.sleep(20)
+            if PAUSED:
+                continue
+            se = get_season()
+            if se and se["end"] <= time.time():
+                grant = bool(se["cfg"].get("grant_on_end", True))
+                uids = finish_season(se["sid"], grant)
+                await notify_end(uids, se["name"], grant)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("season_loop")
+
+
+def spend(uid, cur, amt):
+    u = get_user(uid)
+    if cur == "coins":
+        if u["coins"] < amt:
+            return False
+        x("UPDATE users SET coins=coins-? WHERE uid=?", (int(amt), uid))
+    elif cur == "shards":
+        if u["shards"] < amt:
+            return False
+        x("UPDATE users SET shards=shards-? WHERE uid=?", (int(amt), uid))
+    else:
+        if bal(uid, cur) + 1e-9 < amt:
+            return False
+        add_bal(uid, cur, -amt)
+    return True
+
+
+def price_text(cfg):
+    cur, p = cfg["cur"], cfg["price"]
+    if cur == "stars":
+        return f"{num(p)} ⭐"
+    if cur == "coins":
+        return f"{e('coin')} {num(p)}"
+    if cur == "shards":
+        return f"{e('shard')} {num(p)}"
+    return f"{e(cur)} {fu(p)} {cur}"
+
+
+def price_plain(cfg):
+    cur, p = cfg["cur"], cfg["price"]
+    if cur == "stars":
+        return f"{num(p)} ⭐"
+    if cur in ("coins", "shards"):
+        return f"{num(p)} {'монет' if cur == 'coins' else 'осколков'}"
+    return f"{fu(p)} {cur}"
+
+
+# ════════════════════════════ СЕЗОН: ЭКРАНЫ ИГРОКА ════════════════════════════
+def season_screen(uid, page=None, notice=""):
+    se = get_season()
+    if not se:
+        return (f"🎫 <b>Сезон</b>\n\nСейчас нет активного сезона. Загляните позже!", [[BACK("oth")]])
+    cfg, sid = se["cfg"], se["sid"]
+    ico = bp_icon(cfg)
+    row = sp_row(sid, uid)
+    pts = row["points"] if row else 0
+    prem = bool(row and row["premium"])
+    lvls = cfg["levels"]
+    lvl = sp_level(cfg, pts)
+    done = {(r["level"], r["track"]) for r in q("SELECT level, track FROM sp_claims WHERE sid=? AND uid=?", (sid, uid))}
+    nxt = f" · до следующего: {num(lvls[lvl]['need'] - pts)}" if lvl < len(lvls) else " · максимум!"
+    head = [f"{ico} <b>{esc(se['name'])}</b>",
+            f"{e('hg')} До конца сезона: <b>{fmt_dh(se['end'] - time.time())}</b>",
+            f"{ico} {esc(cfg['bpname'])}: <b>{num(pts)}</b> · уровень <b>{lvl}/{len(lvls)}</b>{nxt}"]
+    if cfg["paid"]:
+        head.append("💎 Премиум-пасс: <b>куплен</b> ✅" if prem else
+                    f"💎 Премиум-пасс: не куплен · цена {price_text(cfg)}")
+    head.append(f"<i>По окончании сезона {esc(cfg['bpname']).lower()} сгорают.</i>")
+    per = 5
+    pages = max(1, math.ceil(len(lvls) / per))
+    if page is None:
+        page = max(lvl - 1, 0) // per
+    page = min(max(page, 0), pages - 1)
+    lines = []
+    for i in range(page * per + 1, min(len(lvls), (page + 1) * per) + 1):
+        lv = lvls[i - 1]
+        reached = lv["need"] <= pts
+        mf = "✅" if (i, "free") in done else ("🎁" if reached else "🔒")
+        mp = "✅" if (i, "paid") in done else ("🎁" if (reached and prem) else "🔒")
+        lines.append(f"<b>{i}.</b> {num(lv['need'])} {ico}\n   {mf} 🆓 {rew_text(lv['free'])}"
+                     + (f"\n   {mp} 💎 {rew_text(lv['paid'])}" if cfg["paid"] else ""))
+    if not lvls:
+        lines.append("Уровни пока не настроены.")
+    text = "\n".join(head) + f"\n\n<b>Награды</b> · стр. {page + 1}/{pages}\n" + "\n".join(lines)
+    if notice:
+        text = notice + "\n\n" + text
+    rows = []
+    n = len(_pending(uid, se))
+    if n:
+        rows.append([B(f"Забрать награды ({n})", "ssn_c", "bonus", "success")])
+    if cfg["paid"] and not prem:
+        rows.append([B(f"Купить премиум · {price_plain(cfg)}", "ssn_b", "shard", "primary")])
+    if pages > 1:
+        rows.append([B("‹", f"ssn:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
+                     B("›", f"ssn:{(page + 1) % pages}")])
+    rows.append([B("Обновить", "ssn", "🔄", "primary"), BACK("oth")])
+    return text, rows
+
+
+@router.callback_query(F.data == "ssn")
+async def h_ssn(ev: CallbackQuery):
+    t, r = season_screen(ev.from_user.id)
+    await show(ev, t, r)
+
+
+@router.callback_query(F.data.startswith("ssn:"))
+async def h_ssn_p(ev: CallbackQuery):
+    t, r = season_screen(ev.from_user.id, int(ev.data.split(":")[1]))
+    await show(ev, t, r)
+
+
+@router.callback_query(F.data == "ssn_c")
+async def h_ssn_c(ev: CallbackQuery):
+    uid = ev.from_user.id
+    se = get_season()
+    if not se:
+        return await alert(ev, "Сезон закончился")
+    got = claim_all(uid, se)
+    if not got:
+        return await alert(ev, "Нет доступных наград")
+    notice = f"{e('ok')} <b>Награды получены:</b>\n" + "\n".join("• " + g for g in got)
+    t, r = season_screen(uid, None, notice)
+    await show(ev, t, r, toast="🎁 Получено")
+
+
+@router.callback_query(F.data == "ssn_b")
+async def h_ssn_b(ev: CallbackQuery):
+    uid = ev.from_user.id
+    se = get_season()
+    if not se or not se["cfg"]["paid"]:
+        return await alert(ev, "Платная часть недоступна")
+    cfg = se["cfg"]
+    row = sp_row(se["sid"], uid)
+    if row and row["premium"]:
+        return await alert(ev, "Премиум-пасс уже куплен")
+    if cfg["cur"] == "stars":
+        return await send_invoice(ev, "Премиум-пасс", f"Премиум-часть пасса «{se['name']}»",
+                                  f"pass:{se['sid']}", int(cfg["price"]))
+    if not spend(uid, cfg["cur"], cfg["price"]):
+        return await alert(ev, "Не хватает средств для покупки")
+    set_premium(uid, se["sid"])
+    t, r = season_screen(uid, None, f"{e('ok')} <b>Премиум-пасс куплен!</b> Награды премиум-части доступны.")
+    await show(ev, t, r, toast="💎 Куплено")
+
+
+# ════════════════════════════ АДМИН: ВВОД ТЕКСТА (ОБЩИЙ) ════════════════════════════
+def _pre(field, vals):
+    return [[B(f"{v}", f"a:cp:{field}:{v}") for v in vals]]
+
+
+ASKS = {
+    "cf:name": ("✏️ <b>Название карты</b>\n\nОтправьте название (до 24 символов).", "a:cn", None),
+    "cf:price": ("💰 <b>Цена карты</b>\n\nОтправьте цену в монетах целым числом, например <code>25000</code>.",
+                 "a:cn", None),
+    "cf:chance": ("🎯 <b>Шанс успеха</b>\n\nПроценты (5–95). Выберите или отправьте число.", "a:cn",
+                  _pre("chance", [50, 60, 70, 80, 90])),
+    "cf:cd": ("⏱ <b>Как часто карта майнит</b>\n\nКД в секундах (1–3600). Выберите или отправьте число.", "a:cn",
+              _pre("cd", [5, 10, 30, 60, 120, 300])),
+    "cf:payback": ("📈 <b>Окупаемость на Lv1</b>\n\nЗа сколько минут карта окупит свою цену при непрерывном "
+                   "майнинге. Чем меньше — тем мощнее карта. Выберите или отправьте число.", "a:cn",
+                   _pre("payback", [300, 600, 1000, 2000, 4000])),
+    "cf:fx": ("⚗️ <b>Особенности карты</b>\n\nОтправьте строки вида <code>ключ значение</code> "
+              "(через новую строку или «;»):\n"
+              "<code>yield 1.3</code> — множитель добычи\n"
+              "<code>chance 0.05</code> — прибавка к шансу (−0.5…0.5)\n"
+              "<code>xp 1.4</code> — множитель опыта\n"
+              "<code>crit 0.1</code> — шанс тройной добычи\n"
+              "<code>gold 0.2</code> — доля добычи монетами\n"
+              "<code>drop 2</code> — множитель шанса редких находок\n"
+              "<code>fail 0.5</code> — доля награды при неудаче\n"
+              "<code>nodrop</code> — не находит редкие ресурсы\n"
+              "<code>clear</code> — убрать все особенности\n\nПример: <code>yield 1.3; chance -0.05</code>",
+              "a:cn", None),
+    "cf:emoji": ("🎨 <b>Эмодзи карты</b>\n\nОтправьте ID премиум-эмодзи (число). Чтобы вернуть стандартное — «-».",
+                 "a:cn", None),
+    "szc:7": ("🎫 <b>Новый сезон · 1 неделя</b>\n\nОтправьте название сезона.", "a:szn", None),
+    "szc:30": ("🎫 <b>Новый сезон · 1 месяц</b>\n\nОтправьте название сезона.", "a:szn", None),
+    "szc:182": ("🎫 <b>Новый сезон · полгода</b>\n\nОтправьте название сезона.", "a:szn", None),
+    "szc:365": ("🎫 <b>Новый сезон · 1 год</b>\n\nОтправьте название сезона.", "a:szn", None),
+    "szc2": ("🎫 <b>Свой срок</b>\n\nОтправьте: <code>дней название</code>\nПример: <code>45 Летний сезон</code>",
+             "a:szn", None),
+    "sf:emoji": ("🎫 <b>Эмодзи очков сезона</b>\n\nОтправьте ID премиум-эмодзи (число). Чтобы убрать — «-».",
+                 "a:sz", None),
+    "sf:bpname": ("✏️ <b>Название очков</b>\n\nНапример: <code>Очки сезона</code> (до 20 символов).", "a:sz", None),
+    "sf:extend": ("⏳ <b>Продлить сезон</b>\n\nНа сколько дней продлить (1–365)?", "a:sz", None),
+    "sf:pph": ("⏱ <b>Очков в час</b>\n\nСколько очков в час приносит любая карта при непрерывном ручном майнинге. "
+               "Число (можно дробное). За цикл очки считаются по КД карты, дробные выпадают вероятностно.",
+               "a:szp:0", None),
+    "sf:autopct": ("🤖 <b>Очки авто-майнинга</b>\n\nСколько процентов от ручных очков даёт авто-майнинг "
+                   "(0–1000). Например <code>50</code> — вдвое меньше.", "a:szp:0", None),
+    "sf:pc": ("✎ <b>Очки для конкретной карты</b>\n\nОтправьте: <code>ID ручные авто</code>\n"
+              "Пример: <code>5 3 1</code> — карта №5 даёт 3 очка за ручной цикл и 1 за авто-цикл "
+              "(авто работает, только если включён в настройках).\n"
+              "Убрать своё значение: <code>5 -</code>", "a:szp:0", None),
+    "sf:lv": ("✏️ <b>Уровень пасса</b>\n\nОтправьте: <code>номер | очков всего | бесплатная | платная</code>\n"
+              "Очки — накопительно (сколько нужно набрать до этого уровня). Номер на 1 больше последнего — "
+              "добавит новый уровень.\n"
+              "Награды через запятую: <code>coins 500, shards 5, xp 200, BTC 0.5, card 1001</code> или «-».\n\n"
+              "Пример: <code>3 | 450 | coins 300 | card 1001, shards 10</code>", "a:szl:0", None),
+    "sf:lvdel": ("🗑 <b>Удалить уровень</b>\n\nОтправьте номер уровня. Следующие уровни сдвинутся.", "a:szl:0", None),
+    "sf:gen": ("⚙️ <b>Сгенерировать уровни</b>\n\nОтправьте: <code>количество база шаг</code>\n"
+               "Очков на 1-й уровень = база, на каждый следующий больше на шаг.\n"
+               "Пример: <code>30 100 25</code>. Награды заполнятся примерно (монеты) — потом их можно изменить.\n"
+               "⚠️ Текущие уровни будут заменены.", "a:szl:0", None),
+    "sf:paid": ("💎 <b>Цена платной части</b>\n\nОтправьте: <code>цена валюта</code>\n"
+                "Валюта: <code>stars</code> (⭐), <code>coins</code>, <code>shards</code> или любая игровая валюта.\n"
+                "Примеры: <code>100 stars</code> · <code>50000 coins</code> · <code>20 shards</code> · "
+                "<code>3 Нефрит</code>", "a:szpd", None),
+}
+
+
+def _num(sv, lo=None, hi=None):
+    v = float(str(sv).strip().replace(",", ".").replace(" ", ""))
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        raise ValueError(f"Допустимо от {lo} до {hi}")
+    return v
+
+
+def apply_fx(fx, text):
+    t = text.strip().lower()
+    if t in ("clear", "сброс", "-"):
+        return {}
+    out = dict(fx)
+    for part in t.replace(";", "\n").splitlines():
+        bits = part.split()
+        if not bits:
+            continue
+        k = bits[0]
+        if k == "nodrop":
+            if len(bits) > 1 and bits[1] in ("0", "нет", "off"):
+                out.pop("nodrop", None)
+            else:
+                out["nodrop"] = True
+            continue
+        if k not in FX_KEYS or len(bits) < 2:
+            raise ValueError(f"Не понял «{part.strip()}». Ключи: " + ", ".join(list(FX_KEYS) + ["nodrop"]))
+        v = float(bits[1].replace(",", "."))
+        lo, hi = FX_KEYS[k]
+        if not lo <= v <= hi:
+            raise ValueError(f"{k}: допустимо от {lo} до {hi}")
+        neutral = 1 if k in ("yield", "xp", "drop") else 0
+        if k == "fail":
+            neutral = FAIL_SHARE
+        if v == neutral:
+            out.pop(k, None)
+        else:
+            out[k] = v
+    return out
+
+
+def admin_input(act, text, aid):
+    """Разбирает текст админа. Возвращает (True, (текст, кнопки)) или (False, сообщение об ошибке)."""
+    text = text.strip()
+    try:
+        if act.startswith("cf:"):
+            d = DRAFT.setdefault(aid, new_draft())
+            f = act[3:]
+            if f == "name":
+                if not text or len(text) > 24:
+                    raise ValueError("Название — от 1 до 24 символов")
+                d["name"] = text
+            elif f == "price":
+                d["price"] = int(_num(text, 1, 10 ** 12))
+            elif f == "chance":
+                d["chance"] = int(_num(text, 5, 95))
+            elif f == "cd":
+                d["cd"] = _num(text, 1, 3600)
+            elif f == "payback":
+                d["payback"] = _num(text, 10, 100000)
+            elif f == "fx":
+                d["fx"] = apply_fx(d["fx"], text)
+            elif f == "emoji":
+                d["emoji"] = parse_emoji_id(text)
+            return True, cardnew_screen(aid, f"{e('ok')} Сохранено")
+
+        if act.startswith("szc:") or act == "szc2":
+            if act == "szc2":
+                days_s, _, name = text.partition(" ")
+                days = int(days_s)
+            else:
+                days, name = int(act.split(":")[1]), text
+            name = name.strip()
+            if not 1 <= days <= 730:
+                raise ValueError("Срок: от 1 до 730 дней")
+            if not name or len(name) > 40:
+                raise ValueError("Название сезона — от 1 до 40 символов")
+            if get_season():
+                raise ValueError("Сезон уже идёт")
+            create_season(name, days)
+            return True, sz_screen(f"{e('ok')} Сезон создан. Настройте очки, уровни и награды.")
+
+        se = get_season()
+        if not se:
+            raise ValueError("Активного сезона нет")
+        cfg = se["cfg"]
+        scr = lambda: sz_screen(f"{e('ok')} Сохранено")
+        if act == "sf:emoji":
+            cfg["emoji"] = parse_emoji_id(text)
+        elif act == "sf:bpname":
+            if not text or len(text) > 20:
+                raise ValueError("Название — от 1 до 20 символов")
+            cfg["bpname"] = text
+        elif act == "sf:extend":
+            se["end"] += int(_num(text, 1, 365)) * 86400
+        elif act == "sf:pph":
+            cfg["pph"] = _num(text, 0, 100000)
+            scr = lambda: szp_screen(0, f"{e('ok')} Сохранено")
+        elif act == "sf:autopct":
+            cfg["auto_pct"] = _num(text, 0, 1000)
+            scr = lambda: szp_screen(0, f"{e('ok')} Сохранено")
+        elif act == "sf:pc":
+            bits = text.split()
+            cid = int(bits[0])
+            if cid not in CARDS:
+                raise ValueError(f"Карты с ID {cid} нет")
+            if len(bits) == 2 and bits[1] == "-":
+                cfg["pc"].pop(str(cid), None)
+            elif len(bits) == 3:
+                cfg["pc"][str(cid)] = [_num(bits[1], 0, 100000), _num(bits[2], 0, 100000)]
+            else:
+                raise ValueError("Формат: ID ручные авто — или: ID -")
+            scr = lambda: szp_screen(0, f"{e('ok')} Сохранено")
+        elif act == "sf:lv":
+            parts = [p.strip() for p in text.split("|")]
+            if len(parts) != 4:
+                raise ValueError("Формат: номер | очки | бесплатная | платная")
+            lv = cfg["levels"]
+            n = int(parts[0])
+            if not 1 <= n <= len(lv) + 1:
+                raise ValueError(f"Номер уровня: от 1 до {len(lv) + 1}")
+            need = int(_num(parts[1], 0, 10 ** 9))
+            prev = lv[n - 2]["need"] if n >= 2 else 0
+            nxt = lv[n]["need"] if n < len(lv) else None
+            if need < prev or (nxt is not None and need > nxt):
+                raise ValueError(f"Очков должно быть от {prev}" + (f" до {nxt}" if nxt is not None else ""))
+            item = dict(need=need, free=parse_rewards(parts[2]), paid=parse_rewards(parts[3]))
+            if n == len(lv) + 1:
+                lv.append(item)
+            else:
+                lv[n - 1] = item
+            scr = lambda: szl_screen(max(0, (n - 1) // 6), f"{e('ok')} Уровень {n} сохранён")
+        elif act == "sf:lvdel":
+            n = int(text)
+            if not 1 <= n <= len(cfg["levels"]):
+                raise ValueError("Такого уровня нет")
+            cfg["levels"].pop(n - 1)
+            x("DELETE FROM sp_claims WHERE sid=? AND level>=?", (se["sid"], n))
+            scr = lambda: szl_screen(0, f"{e('ok')} Уровень удалён")
+        elif act == "sf:gen":
+            bits = text.split()
+            cnt = int(bits[0])
+            base, step = _num(bits[1], 1, 10 ** 7), _num(bits[2], 0, 10 ** 7)
+            if not 1 <= cnt <= 200:
+                raise ValueError("Уровней: от 1 до 200")
+            levels, tot = [], 0.0
+            for i in range(1, cnt + 1):
+                tot += base + step * (i - 1)
+                levels.append(dict(need=int(tot), free=[["coins", 100 * i]],
+                                   paid=[["coins", 250 * i]] + ([["shards", 5]] if i % 5 == 0 else [])))
+            cfg["levels"] = levels
+            x("DELETE FROM sp_claims WHERE sid=?", (se["sid"],))
+            scr = lambda: szl_screen(0, f"{e('ok')} Создано уровней: {cnt}. Награды можно менять.")
+        elif act == "sf:paid":
+            bits = text.split()
+            if len(bits) != 2:
+                raise ValueError("Формат: цена валюта")
+            cur = bits[1].lower()
+            amt = _num(bits[0], 0.0001, 10 ** 12)
+            if cur in ("stars", "coins", "shards"):
+                amt = int(amt)
+                if amt < 1:
+                    raise ValueError("Цена должна быть не меньше 1")
+            elif cur in CUR_LOWER:
+                cur = CUR_LOWER[cur]
+            else:
+                raise ValueError("Валюта: stars, coins, shards или название игровой валюты")
+            cfg["price"], cfg["cur"] = amt, cur
+            scr = lambda: szpd_screen(f"{e('ok')} Сохранено")
+        else:
+            raise ValueError("Неизвестное действие")
+        save_season(se)
+        return True, scr()
+    except ValueError as ex:
+        msg = str(ex)
+        if "literal" in msg or "convert" in msg:
+            msg = "Неверный формат числа"
+        return False, msg
+    except (IndexError, KeyError):
+        return False, "Неверный формат"
+
+
+@ar.message(S.a_in, F.text)
+async def a_input(m: Message, state: FSMContext):
+    data = await state.get_data()
+    await kill(m)
+    ok, res = admin_input(data["act"], m.text, m.from_user.id)
+    if ok:
+        await state.clear()
+        t, r = res
+        await edit_prompt(data, t, r)
+    else:
+        await edit_prompt(data, f"{e('no')} {esc(res)}\n\nПопробуйте ещё раз или вернитесь назад.",
+                          [[BACK(data["back"])]])
+
+
+@ar.callback_query(F.data.startswith("a:ask:"))
+async def a_ask(ev: CallbackQuery, state: FSMContext):
+    act = ev.data[len("a:ask:"):]
+    d = ASKS.get(act)
+    if not d:
+        return await ev.answer()
+    prompt, back, extra = d
+    rows = [list(r) for r in (extra or [])] + [[BACK(back)]]
+    await show(ev, prompt, rows)
+    await state.set_state(S.a_in)
+    await state.update_data(cid=ev.message.chat.id, mid=ev.message.message_id, act=act, back=back)
+
+
+# ════════════════════════════ АДМИН: КАРТЫ ════════════════════════════
+def cardnew_screen(aid, notice=""):
+    d = DRAFT.setdefault(aid, new_draft())
+    L = ["🛠 <b>Новая карта</b>\n",
+         f"Название: <b>{esc(d['name']) or '—'}</b>",
+         f"Цена: {e('coin')} <b>{num(d['price'])}</b>",
+         "Добывает: " + (" + ".join(f"{e(s_)} {s_}" for s_ in d["syms"]) if d["syms"] else "<b>не выбрано</b>"),
+         f"Шанс успеха: <b>{d['chance']}%</b> · Частота: <b>каждые {fmt_cd(d['cd'])}</b>",
+         f"Окупаемость: <b>{d['payback']:g} мин</b> (чем меньше — тем мощнее)"]
+    sc = d["shop_cat"]
+    L.append("Продаётся: <b>" + (SHOP_CAT_NAMES[sc] if sc is not None else "нигде (награда / выдача)") + "</b>")
+    fxt = fx_block(d["fx"])
+    L.append("Особенности:\n" + fxt if fxt else "Особенности: нет")
+    L.append("Эмодзи: " + (f'<tg-emoji emoji-id="{d["emoji"]}">⛏</tg-emoji> <code>{d["emoji"]}</code>'
+                          if d["emoji"] else "по умолчанию"))
+    if d["syms"]:
+        tmp = make_custom(0, dict(d, name=d["name"] or "—"))
+        L.append(f"\n≈ доход на Lv1: {e('coin')} <b>{fu(card_income(tmp, 1, 0, 0))}</b>/мин")
+        L.append("≈ за цикл (Lv1): " + "; ".join(f"{fu(1.5 * tmp['pw'][s_])} {s_}" for s_ in d["syms"]))
+    text = "\n".join(L)
+    if notice:
+        text = notice + "\n\n" + text
+    rows = [[B("Название", "a:ask:cf:name", "✏️"), B("Цена", "a:ask:cf:price", "coin")],
+            [B("Добывает", "a:cn:cur", "pick", "primary"), B("Шанс", "a:ask:cf:chance", "🎯")],
+            [B("Частота (КД)", "a:ask:cf:cd", "hg"), B("Окупаемость", "a:ask:cf:payback", "up")],
+            [B("Где продаётся", "a:cn:shop", "coin", "primary"), B("Особенности", "a:ask:cf:fx", "⚗️")],
+            [B("Эмодзи карты", "a:ask:cf:emoji", "🎨"), B("Сбросить", "a:cn:reset", "🔄", "danger")],
+            [B("Создать карту", "a:cn:ok", "ok", "success")],
+            [BACK("a:cards:0")]]
+    return text, rows
+
+
+def cardcur_screen(aid):
+    d = DRAFT.setdefault(aid, new_draft())
+    rows, line = [], []
+    for s_, _, _ in CUR:
+        on = s_ in d["syms"]
+        line.append(B(("✅ " if on else "") + s_, f"a:cn:t:{s_}", s_, "success" if on else None))
+        if len(line) == 2:
+            rows.append(line)
+            line = []
+    if line:
+        rows.append(line)
+    rows.append([B("Готово", "a:cn", "ok", "primary")])
+    return ("⛏ <b>Что добывает карта?</b>\n\nМожно выбрать несколько валют — карта будет добывать все сразу "
+            "(общая мощность делится между ними)."), rows
+
+
+def cardshop_screen():
+    rows = [[B(n, f"a:cn:s:{i}", None, "primary")] for i, n in enumerate(SHOP_CAT_NAMES)]
+    rows.append([B("Не продаётся (награда сезона / выдача)", "a:cn:s:x", "🎁")])
+    rows.append([BACK("a:cn")])
+    return "🏪 <b>Где продаётся карта?</b>", rows
+
+
+@ar.callback_query(F.data == "a:cn")
+async def a_cn(ev: CallbackQuery):
+    t, r = cardnew_screen(ev.from_user.id)
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data.startswith("a:cn:"))
+async def a_cn_x(ev: CallbackQuery):
+    parts = ev.data.split(":")
+    act = parts[2]
+    aid = ev.from_user.id
+    d = DRAFT.setdefault(aid, new_draft())
+    if act == "cur":
+        t, r = cardcur_screen(aid)
+    elif act == "t":
+        s_ = parts[3]
+        if s_ in d["syms"]:
+            d["syms"].remove(s_)
+        elif s_ in CUR_BASE:
+            d["syms"].append(s_)
+        t, r = cardcur_screen(aid)
+    elif act == "shop":
+        t, r = cardshop_screen()
+    elif act == "s":
+        d["shop_cat"] = None if parts[3] == "x" else int(parts[3])
+        t, r = cardnew_screen(aid, f"{e('ok')} Сохранено")
+    elif act == "reset":
+        DRAFT[aid] = new_draft()
+        t, r = cardnew_screen(aid, "Черновик сброшен")
+    elif act == "ok":
+        if not d["name"].strip():
+            return await alert(ev, "Укажите название")
+        if not d["syms"]:
+            return await alert(ev, "Выберите, что добывает карта")
+        cid = next_card_id()
+        data = {k: d[k] for k in ("name", "price", "syms", "chance", "cd", "payback", "shop_cat", "fx", "emoji")}
+        x("INSERT INTO custom_cards(id,data) VALUES(?,?)", (cid, json.dumps(data, ensure_ascii=False)))
+        CARDS[cid] = make_custom(cid, data)
+        DRAFT.pop(aid, None)
+        hint = ("" if d["shop_cat"] is not None else
+                f"\n\nКарта не продаётся. Добавьте её наградой в уровень пасса: <code>card {cid}</code> "
+                f"(Сезоны → Уровни) или выдайте через «Выдать → Карта».")
+        t = f"{e('ok')} Карта <b>{esc(data['name'])}</b> создана · ID <code>{cid}</code>{hint}"
+        r = [[B("Открыть карту", f"a:cv:{cid}", "miner")], [B("Создать ещё", "a:cn", "➕", "success")],
+             [B("К картам", "a:cards:0")]]
+    else:
+        return await ev.answer()
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data.startswith("a:cp:"))
+async def a_cp(ev: CallbackQuery):
+    _, _, field, val = ev.data.split(":")
+    d = DRAFT.setdefault(ev.from_user.id, new_draft())
+    if field in ("chance", "cd", "payback"):
+        d[field] = int(val)
+    t, r = cardnew_screen(ev.from_user.id, f"{e('ok')} Сохранено")
+    await show(ev, t, r)
+
+
+def cards_admin_screen(page=0):
+    ids = sorted(CARDS)
+    per = 8
+    pages = max(1, math.ceil(len(ids) / per))
+    page = min(max(page, 0), pages - 1)
+    chunk = ids[page * per:(page + 1) * per]
+    L = [f"{e('miner')} <b>Карты</b> · всего {len(ids)} · стр. {page + 1}/{pages}\n"]
+    rows = []
+    for k in chunk:
+        c = CARDS[k]
+        n = q1("SELECT COUNT(*) n FROM user_cards WHERE card_id=?", (k,))["n"]
+        tag = "⚗️" if c["craft"] else ("🆕" if c.get("custom") else "")
+        L.append(f"{k}. {esc(c['name'])} {tag} · {syms_short(c)} · владельцев: {n}")
+        rows.append([B(f"{k} · {c['name']}", f"a:cv:{k}", cbtn_emo(c))])
+    if pages > 1:
+        rows.append([B("‹", f"a:cards:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
+                     B("›", f"a:cards:{(page + 1) % pages}")])
+    rows.append([B("Создать карту", "a:cn", "➕", "success")])
+    rows.append([BACK("a:home")])
+    return "\n".join(L), rows
+
+
+def card_admin_view(cid, notice=""):
+    c = CARDS.get(cid)
+    if not c:
+        return "Карта не найдена.", [[BACK("a:cards:0")]]
+    n = q1("SELECT COUNT(*) n FROM user_cards WHERE card_id=?", (cid,))["n"]
+    shop = ("крафт" if c["craft"] else (SHOP_CAT_NAMES[c["shop_cat"]] if c.get("shop") else "не продаётся"))
+    fxt = fx_block(c["fx"])
+    text = (f"{cem(c)} <b>{esc(c['name'])}</b> · ID <code>{cid}</code>\n\n"
+            f"Добывает: {syms_text(c)}\nЦена: {e('coin')} {num(c['price'])}\n"
+            f"Шанс: {int(c['chance'] * 100)}% · {cd_text(cid)}\nПродаётся: {shop}\n"
+            f"Эмодзи: {c['emoji'] or 'по умолчанию'}\nВладельцев: <b>{n}</b>"
+            + (f"\n\n{fxt}" if fxt else ""))
+    if notice:
+        text = notice + "\n\n" + text
+    return text, [[B("Удалить карту", f"a:cd:{cid}", "no", "danger")], [BACK("a:cards:0")]]
+
+
+@ar.callback_query(F.data.startswith("a:cards:"))
+async def a_cards(ev: CallbackQuery):
+    t, r = cards_admin_screen(int(ev.data.split(":")[2]))
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data.startswith("a:cv:"))
+async def a_cv(ev: CallbackQuery):
+    t, r = card_admin_view(int(ev.data.split(":")[2]))
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data.startswith("a:cd:"))
+async def a_cd(ev: CallbackQuery):
+    cid = int(ev.data.split(":")[2])
+    c = CARDS.get(cid)
+    if not c:
+        return await alert(ev, "Карта не найдена")
+    n = q1("SELECT COUNT(*) n FROM user_cards WHERE card_id=?", (cid,))["n"]
+    if c["craft"]:
+        back = " + ".join(f"{e(s_)} {num(n_)}" for s_, n_ in CRAFT_TIERS[c["grade"]]["cost"].items())
+        what = f"каждому владельцу вернутся ресурсы крафта: {back}"
+    else:
+        what = f"каждому владельцу вернётся {e('coin')} <b>{num(c['price'])}</b> (цена карты)"
+    text = (f"⚠️ <b>Удалить карту «{esc(c['name'])}»?</b>\n\nВладельцев: <b>{n}</b>.\n"
+            f"Карта пропадёт у всех, {what}. Если карта стояла наградой в пассе — награда уберётся. "
+            f"Это необратимо.")
+    await show(ev, text, [[B("Да, удалить", f"a:cdy:{cid}", "no", "danger"), BACK(f"a:cv:{cid}")]])
+
+
+@ar.callback_query(F.data.startswith("a:cdy:"))
+async def a_cdy(ev: CallbackQuery):
+    cid = int(ev.data.split(":")[2])
+    c = CARDS.get(cid)
+    if not c:
+        return await alert(ev, "Карта уже удалена")
+    name = c["name"]
+    owners, refund = delete_card(cid)
+    await show(ev, f"{e('ok')} Карта «{esc(name)}» удалена. Владельцев: {len(owners)}"
+                   + (f" · возврат каждому: {refund}" if owners else ""), [[BACK("a:cards:0")]])
+    for uid in owners:
+        try:
+            await BOT.send_message(uid, f"🗑 Карта <b>{esc(name)}</b> удалена администрацией. "
+                                        f"Вам возвращено: {refund}")
+        except Exception:
+            pass
+        await asyncio.sleep(0.04)
+
+
+# ════════════════════════════ АДМИН: СЕЗОНЫ ════════════════════════════
+def sz_screen(notice=""):
+    se = get_season()
+    if not se:
+        text = ("🎫 <b>Сезоны</b>\n\nАктивного сезона нет. Создайте сезон — игроки будут копить очки за майнинг "
+                "и забирать награды по уровням пасса. Очки, уровни, награды и платную часть настраиваете после "
+                "создания.")
+        if notice:
+            text = notice + "\n\n" + text
+        return text, [[B("Создать сезон", "a:szn", "➕", "success")], [BACK("a:home")]]
+    cfg = se["cfg"]
+    ico = bp_icon(cfg)
+    st = q1("SELECT COUNT(*) n, COALESCE(SUM(premium),0) p FROM sp_users WHERE sid=?", (se["sid"],))
+    lv = cfg["levels"]
+    paid = f"включена · {price_text(cfg)}" if cfg["paid"] else "выключена"
+    text = (f"{ico} <b>Сезон «{esc(se['name'])}»</b>\n\n"
+            f"{e('hg')} До конца: <b>{fmt_dh(se['end'] - time.time())}</b> (до {ts_str(se['end'])})\n"
+            f"Участников: <b>{st['n']}</b> · с премиумом: <b>{st['p']}</b>\n"
+            f"Валюта пасса: {ico} «{esc(cfg['bpname'])}» · эмодзи: {cfg['emoji'] or 'по умолчанию'}\n"
+            f"Уровней: <b>{len(lv)}</b>" + (f" · до {num(lv[-1]['need'])} очков" if lv else "") + "\n"
+            f"Платная часть: <b>{paid}</b>\n"
+            f"Очки: <b>{fpts(cfg['pph'])}</b>/час · авто-майнинг: "
+            + (f"<b>{fpts(cfg['auto_pct'])}%</b>" if cfg["auto_on"] else "<b>без очков</b>") + "\n"
+            f"В конце сезона награды: <b>{'выдаются автоматически' if cfg['grant_on_end'] else 'не выдаются'}</b>\n"
+            f"<i>После окончания очки сезона сгорают.</i>")
+    if notice:
+        text = notice + "\n\n" + text
+    rows = [[B("Очки за майнинг", "a:szp:0", "🎯", "primary"), B("Уровни и награды", "a:szl:0", "up", "primary")],
+            [B("Платная часть", "a:szpd", "shard", "primary")],
+            [B("Эмодзи очков", "a:ask:sf:emoji", bp_emo(cfg)), B("Название очков", "a:ask:sf:bpname", "✏️")],
+            [B("Продлить", "a:ask:sf:extend", "hg"),
+             B(f"Награды в конце: {'ВКЛ' if cfg['grant_on_end'] else 'выкл'}", "a:szt:grant", "🎁")],
+            [B("Завершить / удалить сезон", "a:szend", "no", "danger")],
+            [BACK("a:home")]]
+    return text, rows
+
+
+def szp_screen(page=0, notice=""):
+    se = get_season()
+    if not se:
+        return sz_screen()
+    cfg = se["cfg"]
+    ico = bp_icon(cfg)
+    ids = sorted(CARDS)
+    per = 8
+    pages = max(1, math.ceil(len(ids) / per))
+    page = min(max(page, 0), pages - 1)
+    chunk = ids[page * per:(page + 1) * per]
+    L = [f"{ico} <b>Очки за майнинг</b>\n",
+         f"Базово: <b>{fpts(cfg['pph'])}</b> очков в час на любой карте. У быстрых карт очков за цикл меньше, "
+         f"у медленных больше — в час выходит поровну. Дробные значения выпадают вероятностно.",
+         "Авто-майнинг: " + (f"<b>даёт очки</b>, {fpts(cfg['auto_pct'])}% от ручных" if cfg["auto_on"]
+                             else "<b>очки не даёт</b>"),
+         f"Свои значения у карт: <b>{len(cfg['pc'])}</b> (✎)\n",
+         "<b>Очков за цикл (Lv1):</b>"]
+    for k in chunk:
+        c = CARDS[k]
+        m = card_points(cfg, k, False)
+        a = card_points(cfg, k, True)
+        mark = "✎ " if str(k) in cfg["pc"] else ""
+        L.append(f"{mark}{k}. {esc(c['name'])} · КД {fmt_cd(c['cd'])} · вручную <b>{fpts(m)}</b> · авто <b>"
+                 + (fpts(a) if cfg["auto_on"] else "—") + "</b>")
+    text = "\n".join(L)
+    if notice:
+        text = notice + "\n\n" + text
+    rows = [[B("Очков в час", "a:ask:sf:pph", "hg"),
+             B(f"Авто: {'ВКЛ' if cfg['auto_on'] else 'выкл'}", "a:szt:auto", "miner", "success" if cfg["auto_on"] else None)],
+            [B("Процент для авто", "a:ask:sf:autopct", "🤖"), B("Своё для карты", "a:ask:sf:pc", "✎")],
+            [B("Сбросить свои значения", "a:szt:pcclr", "🔄", "danger")]]
+    if pages > 1:
+        rows.append([B("‹", f"a:szp:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
+                     B("›", f"a:szp:{(page + 1) % pages}")])
+    rows.append([BACK("a:sz")])
+    return text, rows
+
+
+def szl_screen(page=0, notice=""):
+    se = get_season()
+    if not se:
+        return sz_screen()
+    cfg = se["cfg"]
+    ico = bp_icon(cfg)
+    lv = cfg["levels"]
+    per = 6
+    pages = max(1, math.ceil(len(lv) / per))
+    page = min(max(page, 0), pages - 1)
+    L = [f"{ico} <b>Уровни и награды</b> · стр. {page + 1}/{pages}\n"]
+    for i in range(page * per + 1, min(len(lv), (page + 1) * per) + 1):
+        it = lv[i - 1]
+        L.append(f"<b>{i}.</b> {num(it['need'])} {ico}\n   🆓 {rew_text(it['free'])}\n   💎 {rew_text(it['paid'])}")
+    if not lv:
+        L.append("Уровней пока нет. Добавьте вручную или сгенерируйте.")
+    text = "\n".join(L)
+    if notice:
+        text = notice + "\n\n" + text
+    rows = [[B("Изменить / добавить", "a:ask:sf:lv", "✏️", "primary"), B("Удалить", "a:ask:sf:lvdel", "🗑")],
+            [B("Сгенерировать", "a:ask:sf:gen", "⚙️"), B("Очистить все", "a:szt:lvclr", "no", "danger")]]
+    if pages > 1:
+        rows.append([B("‹", f"a:szl:{(page - 1) % pages}"), B(f"{page + 1}/{pages}", "noop"),
+                     B("›", f"a:szl:{(page + 1) % pages}")])
+    rows.append([BACK("a:sz")])
+    return text, rows
+
+
+def szpd_screen(notice=""):
+    se = get_season()
+    if not se:
+        return sz_screen()
+    cfg = se["cfg"]
+    n = q1("SELECT COALESCE(SUM(premium),0) p FROM sp_users WHERE sid=?", (se["sid"],))["p"]
+    text = (f"💎 <b>Платная часть пасса</b>\n\nСтатус: <b>{'включена' if cfg['paid'] else 'выключена'}</b>\n"
+            f"Цена: <b>{price_text(cfg)}</b>\nКупили: <b>{n}</b>\n\n"
+            f"Платная часть открывает вторую награду на каждом уровне (колонка «платная» в уровнях). "
+            f"Купить можно за ⭐ Telegram Stars, монеты, осколки или любую игровую валюту.")
+    if notice:
+        text = notice + "\n\n" + text
+    rows = [[B(f"Платная часть: {'ВКЛ' if cfg['paid'] else 'выкл'}", "a:szt:paid", "💎",
+               "success" if cfg["paid"] else None)],
+            [B("Цена и валюта", "a:ask:sf:paid", "coin", "primary")],
+            [BACK("a:sz")]]
+    return text, rows
+
+
+@ar.callback_query(F.data == "a:sz")
+async def a_sz(ev: CallbackQuery):
+    t, r = sz_screen()
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data == "a:szn")
+async def a_szn(ev: CallbackQuery):
+    if get_season():
+        return await alert(ev, "Сезон уже идёт. Сначала завершите его.")
+    rows = [[B("Неделя", "a:ask:szc:7", "hg", "primary"), B("Месяц", "a:ask:szc:30", "hg", "primary")],
+            [B("Полгода", "a:ask:szc:182", "hg", "primary"), B("Год", "a:ask:szc:365", "hg", "primary")],
+            [B("Свой срок", "a:ask:szc2", "✏️")], [BACK("a:sz")]]
+    await show(ev, "🎫 <b>Новый сезон</b>\n\nВыберите длительность.", rows)
+
+
+@ar.callback_query(F.data.startswith("a:szp:"))
+async def a_szp(ev: CallbackQuery):
+    t, r = szp_screen(int(ev.data.split(":")[2]))
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data.startswith("a:szl:"))
+async def a_szl(ev: CallbackQuery):
+    t, r = szl_screen(int(ev.data.split(":")[2]))
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data == "a:szpd")
+async def a_szpd(ev: CallbackQuery):
+    t, r = szpd_screen()
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data.startswith("a:szt:"))
+async def a_szt(ev: CallbackQuery):
+    what = ev.data.split(":")[2]
+    se = get_season()
+    if not se:
+        return await alert(ev, "Сезона нет")
+    cfg = se["cfg"]
+    if what == "auto":
+        cfg["auto_on"] = not cfg["auto_on"]
+        scr = lambda: szp_screen(0)
+    elif what == "pcclr":
+        cfg["pc"] = {}
+        scr = lambda: szp_screen(0, f"{e('ok')} Свои значения сброшены")
+    elif what == "grant":
+        cfg["grant_on_end"] = not cfg["grant_on_end"]
+        scr = lambda: sz_screen()
+    elif what == "paid":
+        cfg["paid"] = not cfg["paid"]
+        scr = lambda: szpd_screen()
+    elif what == "lvclr":
+        cfg["levels"] = []
+        x("DELETE FROM sp_claims WHERE sid=?", (se["sid"],))
+        scr = lambda: szl_screen(0, f"{e('ok')} Все уровни удалены")
+    else:
+        return await ev.answer()
+    save_season(se)
+    t, r = scr()
+    await show(ev, t, r)
+
+
+@ar.callback_query(F.data == "a:szend")
+async def a_szend(ev: CallbackQuery):
+    se = get_season()
+    if not se:
+        return await alert(ev, "Сезона нет")
+    n = q1("SELECT COUNT(*) n FROM sp_users WHERE sid=?", (se["sid"],))["n"]
+    text = (f"⚠️ <b>Завершить сезон «{esc(se['name'])}»?</b>\n\nУчастников: <b>{n}</b>. Очки сезона у всех сгорят.\n\n"
+            f"• <b>Выдать награды</b> — каждому игроку автоматически выдадутся все награды, которые он уже "
+            f"заработал (с учётом платной части).\n"
+            f"• <b>Без наград</b> — сезон просто удаляется, невыданное сгорает.")
+    await show(ev, text, [[B("Завершить и выдать награды", "a:szfin:1", "bonus", "success")],
+                          [B("Удалить без наград", "a:szfin:0", "no", "danger")], [BACK("a:sz")]])
+
+
+@ar.callback_query(F.data.startswith("a:szfin:"))
+async def a_szfin(ev: CallbackQuery):
+    grant = ev.data.split(":")[2] == "1"
+    se = get_season()
+    if not se:
+        return await alert(ev, "Сезона нет")
+    name = se["name"]
+    uids = finish_season(se["sid"], grant)
+    await show(ev, f"{e('ok')} Сезон «{esc(name)}» завершён. Участников: {len(uids)}. "
+                   + ("Награды выданы." if grant else "Награды не выдавались."), [[B("К сезонам", "a:sz", "🎫")]])
+    await notify_end(uids, name, grant)
+
+
 # ════════════════════════════ ЗАПУСК ════════════════════════════
 BG_TASKS = []
 
@@ -3296,6 +4572,7 @@ async def main():
     if not BOT_TOKEN:
         raise SystemExit("Не задан токен: переменная окружения BOT_TOKEN (или BOT_TOCEN)")
     init_db()
+    load_custom_cards()
     PAUSED = meta_get("paused", "0") == "1"
     recover_downtime()
     meta_set("hb", time.time())
@@ -3311,7 +4588,7 @@ async def main():
     dp.include_router(early)
     dp.include_router(ar)
     dp.include_router(router)
-    for coro in (rate_loop(), auto_loop(), heartbeat_loop(), remind_loop()):
+    for coro in (rate_loop(), auto_loop(), heartbeat_loop(), remind_loop(), season_loop()):
         BG_TASKS.append(asyncio.create_task(coro))
     await BOT.delete_webhook(drop_pending_updates=True)
     me = await BOT.get_me()
