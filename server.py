@@ -2093,6 +2093,17 @@ async def on_message(m: Message):
     await post_input(m)
 
 
+@dp.errors()
+async def on_error(event):
+    exc = event.exception
+    if isinstance(exc, TelegramForbiddenError):  # пользователь заблокировал бота — не ошибка
+        return True
+    if isinstance(exc, TelegramBadRequest) and ("not modified" in str(exc) or "query is too old" in str(exc)):
+        return True
+    log.error("Необработанная ошибка: %r", exc, exc_info=exc)
+    return True
+
+
 async def main():
     dp.include_router(r)
     for ev in allr("SELECT id FROM events WHERE status='running'"):
