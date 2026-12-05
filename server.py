@@ -33,9 +33,9 @@ from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButto
                            ReplyParameters)
 
 # ───────────────────────────── конфиг ─────────────────────────────
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("API_TOKEN")
 if not BOT_TOKEN:
-    raise SystemExit("Не задана переменная окружения BOT_TOKEN")
+    raise SystemExit("Не задана переменная окружения BOT_TOKEN (добавьте её в настройках бота на хосте)")
 ADMINS = {6977407005, 5068550043}
 DB_PATH = os.getenv("DB_PATH", "stenka.db")
 BTN_ICONS = os.getenv("BTN_ICONS", "1") == "1"
