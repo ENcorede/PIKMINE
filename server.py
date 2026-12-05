@@ -452,7 +452,7 @@ dp.callback_query.outer_middleware(Gate())
 @r.message(CommandStart())
 async def cmd_start(m: Message):
     NICKWAIT.pop(m.from_user.id, None)
-    await m.answer(main_text(), reply_markup=main_kb())  # /start-сообщение никогда не удаляется
+    await safe(m.answer, main_text(), reply_markup=main_kb(), _uid=m.from_user.id)  # /start-сообщение никогда не удаляется
 
 
 @r.callback_query(F.data.startswith("m:"))
@@ -926,7 +926,8 @@ def panel_kb():
               [btn("✉️ Написать пользователю", "a:dm"), btn("👤 Пользователь", "a:us")],
               [btn("⏱ Таймер публикации", "a:tm"),
                btn("▶️ Возобновить посты" if kget("paused", "0") == "1" else "⏸ Остановить посты", "a:ps")],
-              [btn("📈 Мои посты", "a:me"), btn("⚔️ События", "a:ev")],
+              [btn("⚔️ Создать бойню", "a:ev:new:battle"), btn("❓ Создать викторину", "a:ev:new:quiz")],
+              [btn("📈 Мои посты", "a:me"), btn("📋 Все события", "a:ev")],
               [btn("💾 База данных", "a:db")],
               [btn("Закрыть", "a:x", "cross")])
 
@@ -999,6 +1000,18 @@ async def cmd_panel(m: Message):
     ASTATE.pop(aid, None)
     s = await m.answer(panel_text(), reply_markup=panel_kb())
     PANEL[aid] = (s.chat.id, s.message_id)
+
+
+@r.message(Command("battle", "quiz", "events"))
+async def cmd_event(m: Message):
+    aid = m.from_user.id
+    if aid not in ADMINS:
+        return
+    ASTATE.pop(aid, None)
+    cmd = m.text.split()[0][1:].split("@")[0]
+    s = await m.answer("⏳")
+    PANEL[aid] = (s.chat.id, s.message_id)
+    await admin_event_cb(aid, ["a", "ev"] if cmd == "events" else ["a", "ev", "new", cmd])
 
 
 def export_db():
