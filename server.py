@@ -2108,7 +2108,9 @@ def roll_result(p, dtype, g=None):
         return k
     if random.random() * 100 < EMPTY_CHANCE:
         return "empty"
-    if p.get("kurh") and random.random() < 0.02:  # Курх: крысы чаще
+    if p.get("kurh") and random.random() < 0.02:  # Курх: крысы чаще, но с тем же кулдауном
+        if g is not None:
+            g.setdefault("cool", {})["rat"] = random.choice([3, 4])
         return "rat"
     x = random.random() * 100
     if x < 0.01:
