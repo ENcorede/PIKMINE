@@ -13,7 +13,9 @@ Stenka — бот с играми: Викторина и «Бесконечны�
 """
 import asyncio
 import html
+import io
 import json
+import zipfile
 import logging
 import os
 import random
@@ -29,7 +31,7 @@ from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest,
                                 TelegramForbiddenError, TelegramRetryAfter)
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, InlineQuery, InlineQueryResultPhoto, URLInputFile,
+                           InlineKeyboardMarkup, InlineQuery, InlineQueryResultPhoto, InputMediaPhoto, URLInputFile,
                            InputTextMessageContent, LinkPreviewOptions, Message)
 
 # ───────────────────────────── конфиг ─────────────────────────────
@@ -186,6 +188,7 @@ CREATE TABLE IF NOT EXISTS broadcasts(id INTEGER PRIMARY KEY AUTOINCREMENT, ts R
 CREATE TABLE IF NOT EXISTS bc_msgs(bc_id INTEGER, user_id INTEGER, msg_id INTEGER);
 CREATE INDEX IF NOT EXISTS i_bcm ON bc_msgs(bc_id);
 CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY, title TEXT, seen REAL);
+CREATE TABLE IF NOT EXISTS media(key TEXT PRIMARY KEY, data BLOB, filename TEXT);
 CREATE TABLE IF NOT EXISTS seasons(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, start REAL, end REAL,
  status TEXT DEFAULT 'active');
 """)
@@ -476,16 +479,24 @@ def nick_kb(row):
     return kb(*rows)
 
 
-async def show(cb, text, markup):
+async def show(cb, text, markup, screen=None):
+    img = photo_src(screen)
+    has_photo = bool(cb.message.photo)
     try:
-        if cb.message.photo:
-            await cb.message.edit_caption(caption=text, reply_markup=markup)
-        else:
+        if img is not None and has_photo:
+            await cb.message.edit_media(InputMediaPhoto(media=img, caption=text, parse_mode=ParseMode.HTML),
+                                        reply_markup=markup)
+            return
+        if img is None and not has_photo:
             await cb.message.edit_text(text, reply_markup=markup, link_preview_options=NOPREV)
+            return
     except TelegramBadRequest as e:
         if "not modified" in str(e):
             return
-        await send(cb.message.chat.id, text, markup)
+    m = await send_screen(cb.message.chat.id, screen, text, markup)
+    if m:
+        menu_touch(cb.from_user.id, m.message_id)
+    await safe(cb.message.delete)
 
 
 # ───────────────────────────── middleware ─────────────────────────────
@@ -553,12 +564,7 @@ async def cmd_start(m: Message, command: CommandObject):
             if not await is_chat_admin(chat_id, uid):
                 return await send(uid, f"{ce('cross')} Вы не администратор этого чата.")
             return await start_private_wizard(uid, parts[1], chat_id, None)
-    s = await safe(m.answer_photo, photo_src("menu"), caption=main_text(), reply_markup=main_kb(), _uid=uid)
-    if s is None:
-        log.warning("Баннер меню не отправлен, показан текст")
-        s = await safe(m.answer, main_text(), reply_markup=main_kb(), _uid=uid)
-    else:
-        remember_photo("menu", s)
+    s = await send_screen(uid, "menu", main_text(), main_kb())
     if s:
         menu_touch(uid, s.message_id)
     if arg.startswith("ev_") and arg[3:].isdigit():
@@ -593,21 +599,21 @@ async def menu(cb: CallbackQuery):
     row = U(uid)
     await cb.answer()
     if act == "main":
-        await show(cb, main_text(), main_kb())
+        await show(cb, main_text(), main_kb(), "menu")
     elif act == "games":
-        await show(cb, games_text(), kb(back_row("m:main")))
+        await show(cb, games_text(), kb(back_row("m:main")), "games")
     elif act == "lead":
-        await show(cb, leaders_text(), kb(back_row("m:main")))
+        await show(cb, leaders_text(), kb(back_row("m:main")), "leaders")
     elif act == "lvl":
-        await show(cb, lvl_text(row["gwins"]), kb(back_row("m:main")))
+        await show(cb, lvl_text(row["gwins"]), kb(back_row("m:main")), "level")
     elif act == "nick":
         NICKWAIT[uid] = (cb.message.chat.id, cb.message.message_id, time.time())
-        await show(cb, nick_text(row), nick_kb(row))
+        await show(cb, nick_text(row), nick_kb(row), "nick")
     elif act == "nickdel":
         q("UPDATE users SET nick=NULL, nick_l=NULL WHERE id=?", uid)
         row = U(uid)
         NICKWAIT[uid] = (cb.message.chat.id, cb.message.message_id, time.time())
-        await show(cb, nick_text(row, f"{ce('check')} Ник удалён."), nick_kb(row))
+        await show(cb, nick_text(row, f"{ce('check')} Ник удалён."), nick_kb(row), "nick")
     elif act == "priv":
         await priv_chats_menu(cb)
 
@@ -625,7 +631,7 @@ async def priv_chats_menu(cb):
                 f"Добавьте бота в чат и напишите там /gameStenka.")
     else:
         text = f"{ce('lock')} <b>Приватная игра</b>\n\nВыберите чат, где вы администратор:"
-    await show(cb, text, kb(*rows, back_row("m:main")))
+    await show(cb, text, kb(*rows, back_row("m:main")), "priv")
 
 
 @r.callback_query(F.data.startswith("pc:"))
@@ -736,6 +742,7 @@ def panel_kb():
               [btn("❓ Викторина", "a:ev:new:quiz", "quiz"), btn("Двери", "a:ev:new:doors", "dkey")],
               [btn("📋 Все события", "a:ev:p:0")],
               [btn("🏁 Сезон", "a:se")],
+              [btn("🖼 Картинки", "a:img")],
               [btn("💾 База данных", "a:db")],
               [btn("Закрыть", "a:x", "cross")])
 
@@ -813,19 +820,23 @@ async def cmd_event(m: Message):
         await admin_event_cb(aid, ["a", "ev", "new", cmd])
 
 
-def export_db():
+def export_db(media_index=None):
     data = {"version": 3, "exported": time.time(),
             "users": [dict(x) for x in allr("SELECT * FROM users")],
             "kv": {x["key"]: x["value"] for x in allr("SELECT * FROM kv")},
             "events": [dict(x) for x in allr("SELECT * FROM events")],
             "ev_players": [dict(x) for x in allr("SELECT * FROM ev_players")],
             "chats": [dict(x) for x in allr("SELECT * FROM chats")],
-            "seasons": [dict(x) for x in allr("SELECT * FROM seasons")]}
+            "seasons": [dict(x) for x in allr("SELECT * FROM seasons")],
+            "media": media_index or []}
     return json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
 
 
 def import_db(raw):
-    d = json.loads(raw.decode("utf-8"))
+    return import_data(json.loads(raw.decode("utf-8")))
+
+
+def import_data(d):
     con.execute("BEGIN")
     try:
         for tbl in ("users", "events", "ev_players", "chats", "seasons"):
@@ -855,6 +866,31 @@ def audience_ids(aud):
             inside = {x["user_id"] for x in allr("SELECT user_id FROM ev_players WHERE event_id=?", ev["id"])}
             ids = [u for u in ids if u not in inside]
     return ids
+
+
+def export_zip():
+    index = []
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for row in allr("SELECT key, data, filename FROM media"):
+            index.append({"key": row["key"], "filename": row["filename"], "null": row["data"] is None})
+            if row["data"] is not None:
+                z.writestr(f"media/{row['key']}", bytes(row["data"]))
+        z.writestr("stenka_db.txt", export_db(index))
+    return buf.getvalue()
+
+
+def import_zip(raw):
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        d = json.loads(z.read("stenka_db.txt").decode("utf-8"))
+        n = import_data(d)
+        for item in d.get("media", []):
+            if item.get("null"):
+                set_media(item["key"], None, None)
+            else:
+                set_media(item["key"], z.read(f"media/{item['key']}"), item.get("filename"))
+    PHOTO_ID.clear()
+    return n
 
 
 async def run_broadcast(aid, draft):
@@ -940,16 +976,18 @@ async def admin_cb(cb: CallbackQuery):
         await edit_panel(aid, "💾 <b>База данных</b>\n\nСохраняются настройки, победы, наказания, события и сезоны.",
                          kb([btn("📤 Скачать .txt", "a:dbx")], [btn("📥 Импортировать .txt", "a:dbi")], back_row("a:home")))
     elif sec == "dbx":
-        name = f"stenka_db_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
-        await safe(bot.send_document, aid, BufferedInputFile(export_db(), filename=name), caption="💾 Резервная копия")
+        name = f"stenka_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        await safe(bot.send_document, aid, BufferedInputFile(export_zip(), filename=name), caption="💾 Резервная копия (ZIP: база и картинки)")
     elif sec == "dbi":
-        await ask(aid, "import", "📥 Отправьте файл .txt из экспорта. Данные объединятся с текущими.")
+        await ask(aid, "import", "📥 Отправьте ZIP-архив из экспорта (или .txt). Данные объединятся с текущими.")
     elif sec == "u":
         await admin_user_cb(aid, p)
     elif sec == "ev":
         await admin_event_cb(aid, p)
     elif sec == "se":
         await admin_season_cb(aid, p)
+    elif sec == "img":
+        await admin_img_cb(aid, p)
 
 
 async def admin_user_cb(aid, p):
@@ -976,38 +1014,41 @@ async def do_warn(uid, kind=None):
 
 
 # ── сезоны ──
-async def admin_season_cb(aid, p):
-    op = p[2] if len(p) > 2 else "home"
-    s = active_season()
-    if op == "home":
-        if s:
-            text = (f"🏁 <b>Сезон</b>\n\nСейчас идёт: {s['name']}\nНачало: {fmt_dt(s['start'])}\n"
-                    f"Конец: {fmt_dt(s['end'])}\n\nПо окончании срока лидерборд обнулится. Уровни не сбрасываются.")
-            rows = [[btn("✅ Завершить без обнуления", "a:se:fin", "check")],
-                    [btn("🗑 Удалить сезон", "a:se:del", "trash", "danger")]]
-        else:
-            text = ("🏁 <b>Сезон</b>\n\nСезон не идёт. Создайте сезон: лидерборд будет копить победы, "
-                    "а по окончании срока обнулится.")
-            rows = [[btn("➕ Создать сезон", "a:se:new", "crown")]]
-        await edit_panel(aid, text, kb(*rows, back_row("a:home")))
-    elif op == "new":
-        if s:
-            return await edit_panel(aid, "Сначала завершите или удалите текущий сезон.", kb(back_row("a:se")))
-        rows = [[btn(lbl, f"a:se:d:{d}")] for d, lbl in SEASON_DAYS]
-        await edit_panel(aid, "🏁 <b>Длительность сезона</b>", kb(*rows, back_row("a:se")))
-    elif op == "d":
-        days = int(p[3])
-        ASTATE[aid] = dict(kind="season_name", days=days)
-        await edit_panel(aid, "🏁 Отправьте название сезона. Можно использовать премиум-эмодзи.",
-                         kb([btn("Отмена", "a:se", "back")]))
-    elif op == "fin" and s:
-        q("UPDATE seasons SET status='finished', end=? WHERE id=?", time.time(), s["id"])
-        await edit_panel(aid, f"✅ Сезон «{s['name']}» завершён. Лидерборд не обнулён.", kb(back_row("a:home")))
-    elif op == "del" and s:
-        q("DELETE FROM seasons WHERE id=?", s["id"])
-        await edit_panel(aid, "🗑 Сезон удалён. Лидерборд не обнулён.", kb(back_row("a:home")))
-    else:
-        await admin_season_cb(aid, ["a", "se", "home"])
+async def admin_img_cb(aid, p):
+    op = p[2] if len(p) > 2 else "list"
+    if op == "list":
+        rows = []
+        for key, name in SCREEN_NAMES.items():
+            row = media_row(key)
+            if row is None:
+                st = "стандарт" if key in PHOTO else "нет"
+            elif row["data"] is None:
+                st = "без картинки"
+            else:
+                st = "своя"
+            rows.append([btn(f"{name}: {st}", f"a:img:k:{key}")])
+        await edit_panel(aid, "🖼 <b>Картинки</b>\n\nНажмите экран, чтобы загрузить, убрать или вернуть стандартную.",
+                         kb(*rows, back_row("a:home")))
+    elif op == "k":
+        key = p[3]
+        await edit_panel(aid, f"🖼 <b>{SCREEN_NAMES[key]}</b>", kb(
+            [btn("📷 Загрузить картинку", f"a:img:up:{key}")],
+            [btn("🚫 Без картинки", f"a:img:none:{key}")],
+            [btn("♻️ Вернуть стандартную", f"a:img:def:{key}")],
+            back_row("a:img")))
+    elif op == "up":
+        key = p[3]
+        await ask(aid, "img", f"📷 Отправьте фото для «{SCREEN_NAMES[key]}» (не файлом). Оно сохранится в базе.", key=key)
+    elif op == "none":
+        key = p[3]
+        set_media(key, None, None)
+        PHOTO_ID.pop(key, None)
+        await admin_img_cb(aid, ["a", "img", "k", key])
+    elif op == "def":
+        key = p[3]
+        q("DELETE FROM media WHERE key=?", key)
+        PHOTO_ID.pop(key, None)
+        await admin_img_cb(aid, ["a", "img", "k", key])
 
 
 def season_expire_check():
@@ -1406,6 +1447,18 @@ async def admin_input(m: Message):
     aid = m.from_user.id
     st = ASTATE[aid]
     k = st["kind"]
+    if k == "img":
+        if not m.photo:
+            await safe(m.delete)
+            return await edit_panel(aid, "❌ Нужно отправить фото (не файлом).", kb([btn("Отмена", "a:img", "back")]))
+        key = st["key"]
+        f = await bot.get_file(m.photo[-1].file_id)
+        raw = (await bot.download_file(f.file_path)).read()
+        set_media(key, raw, f"{key}.jpg")
+        PHOTO_ID.pop(key, None)
+        ASTATE.pop(aid, None)
+        await safe(m.delete)
+        return await edit_panel(aid, f"✅ Картинка для «{SCREEN_NAMES[key]}» сохранена.", kb(back_row("a:img")))
     txt = (m.text or "").strip()
     if k == "wiz" and st.get("qstage") == "imp" and m.document:
         try:
@@ -1446,7 +1499,8 @@ async def admin_input(m: Message):
         try:
             f = await bot.get_file(m.document.file_id)
             raw = (await bot.download_file(f.file_path)).read()
-            n = import_db(raw)
+            fname = (m.document.file_name or "").lower()
+            n = import_zip(raw) if fname.endswith(".zip") else import_db(raw)
             ASTATE.pop(aid, None)
             await edit_panel(aid, f"✅ Импорт завершён. Пользователей в файле: {n}.", kb(back_row("a:home")))
         except Exception as e:
@@ -1547,17 +1601,51 @@ async def launch_event(eid):
     return None
 
 
-PHOTO_ID = {}  # ключ картинки -> file_id после первой успешной загрузки
+PHOTO_ID = {}  # ключ картинки -> file_id (кэш после первой отправки)
+SCREEN_NAMES = {"menu": "Главное меню", "games": "Игры", "leaders": "Лидеры", "level": "Уровень",
+                "nick": "Игровой ник", "priv": "Приватная игра", "quiz": "Созыв на викторину",
+                "doors": "Созыв на двери"}
+
+
+def media_row(key):
+    return one("SELECT data, filename FROM media WHERE key=?", key)
+
+
+def set_media(key, data, filename):
+    q("INSERT OR REPLACE INTO media(key,data,filename) VALUES(?,?,?)", key, data, filename)
 
 
 def photo_src(key):
-    """Сначала file_id (уже загружено в Telegram), иначе бот скачивает картинку сам."""
-    return PHOTO_ID.get(key) or URLInputFile(PHOTO[key], filename=f"{key}.png", timeout=60)
+    """None — картинки нет. Своя из БД, иначе стандартная (если есть)."""
+    if not key:
+        return None
+    if key in PHOTO_ID:
+        return PHOTO_ID[key]
+    row = media_row(key)
+    if row:
+        if row["data"] is None:
+            return None
+        return BufferedInputFile(bytes(row["data"]), filename=row["filename"] or f"{key}.jpg")
+    if key in PHOTO:
+        return URLInputFile(PHOTO[key], filename=f"{key}.png", timeout=60)
+    return None
 
 
 def remember_photo(key, m):
-    if m is not None and getattr(m, "photo", None) and key not in PHOTO_ID:
-        PHOTO_ID[key] = m.photo[-1].file_id
+    if m is not None and getattr(m, "photo", None):
+        PHOTO_ID.setdefault(key, m.photo[-1].file_id)
+
+
+async def send_screen(chat_id, key, text, markup=None):
+    """Экран: картинка, если задана, иначе текст."""
+    img = photo_src(key)
+    if img is None:
+        return await send(chat_id, text, markup)
+    m = await safe(bot.send_photo, chat_id, img, caption=text, reply_markup=markup, _uid=chat_id)
+    if m is None:
+        return await send(chat_id, text, markup)
+    remember_photo(key, m)
+    return m
 
 
 def ann_key(eid):
@@ -1566,27 +1654,15 @@ def ann_key(eid):
 
 
 def ann_photo(eid):
-    return PHOTO[ann_key(eid)]
+    return PHOTO[ann_key(eid)]  # для инлайн-пересылки нужна публичная ссылка
 
 
 async def send_ann_pm(uid, eid, markup=None):
-    key = ann_key(eid)
-    m = await safe(bot.send_photo, uid, photo_src(key), caption=ann_text(eid), reply_markup=markup, _uid=uid)
-    if m is None:  # картинка не ушла — отправляем текст, чтобы приглашение всё равно дошло
-        log.warning("Картинка %s не отправлена в ЛС %s, отправлен текст", key, uid)
-        return await send(uid, ann_text(eid), markup)
-    remember_photo(key, m)
-    return m
+    return await send_screen(uid, ann_key(eid), ann_text(eid), markup)
 
 
 async def send_ann_chat(chat_id, eid, markup=None):
-    key = ann_key(eid)
-    m = await safe(bot.send_photo, chat_id, photo_src(key), caption=ann_text(eid), reply_markup=markup)
-    if m is None:
-        log.warning("Картинка %s не отправлена в чат %s, отправлен текст", key, chat_id)
-        return await send_chat(chat_id, ann_text(eid), markup)
-    remember_photo(key, m)
-    return m
+    return await send_screen(chat_id, ann_key(eid), ann_text(eid), markup)
 
 
 async def announce_private(eid):
@@ -2022,9 +2098,14 @@ def roll_result(p, dtype, g=None):
             p["keys"] -= 1
             return "g_" + random.choice(GOLD_POOL)
         return None
-    if p.get("dark"):  # Темнота: следующая дверь случайная
+    if p.get("dark"):  # Темнота: следующая дверь случайная, но предметы тоже не повторяются подряд
         p["dark"] = False
-        return random.choice([k for k, _ in DOOR_POOL] + ["empty"])
+        cool = g.setdefault("cool", {}) if g is not None else {}
+        cands = [k for k, _ in DOOR_POOL if cool.get(k, 0) == 0] + ["empty"]
+        k = random.choice(cands)
+        if k != "empty" and g is not None:
+            cool[k] = random.choice([3, 4])
+        return k
     if random.random() * 100 < EMPTY_CHANCE:
         return "empty"
     if p.get("kurh") and random.random() < 0.02:  # Курх: крысы чаще
@@ -2041,7 +2122,7 @@ def roll_result(p, dtype, g=None):
     keys, w = zip(*pool)
     key = random.choices(keys, w)[0]
     if g is not None:  # один и тот же предмет не выпадает 2-3 хода подряд
-        cool[key] = random.choice([2, 3])
+        cool[key] = random.choice([3, 4])
     return key
 
 
@@ -2456,6 +2537,8 @@ def apply_outcome(g, u, key, rooms, picked_items):
         p["mg"] = {"kind": "demon", "code": "".join(random.choice("0123456789") for _ in range(3)), "buf": ""}
     elif key == "death":
         targets = random.sample(alive, min(3, len(alive)))
+        for t in targets:
+            P[t]["mask"] = random.choice(MASKS)
         p["mg"] = {"kind": "death", "targets": targets}
     elif key == "potion":
         p["mg"] = {"kind": "potion"}
@@ -2567,7 +2650,7 @@ def mg_ui(g, u):
         rows = []
         for t in mg["targets"]:
             tp = g["players"][t]
-            label = h(tp["name"])[:20] if p["nameseen"] else tp["mask"]
+            label = (tp["name"] or "Игрок")[:20] if p["nameseen"] else (tp["mask"] or "❔")
             rows.append([btn(label, f"mg:{eid}:{u}:{t}", None)])
         return (f"{ce('death')} <b>Игра в смерть.</b> Выберите, кто умрёт. Если не выберете, умрёте сами.", kb(*rows))
     if k == "potion":
