@@ -29,7 +29,7 @@ from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest,
                                 TelegramForbiddenError, TelegramRetryAfter)
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, InlineQuery, InlineQueryResultPhoto,
+                           InlineKeyboardMarkup, InlineQuery, InlineQueryResultPhoto, URLInputFile,
                            InputTextMessageContent, LinkPreviewOptions, Message)
 
 # ───────────────────────────── конфиг ─────────────────────────────
@@ -553,7 +553,12 @@ async def cmd_start(m: Message, command: CommandObject):
             if not await is_chat_admin(chat_id, uid):
                 return await send(uid, f"{ce('cross')} Вы не администратор этого чата.")
             return await start_private_wizard(uid, parts[1], chat_id, None)
-    s = await safe(m.answer_photo, PHOTO["menu"], caption=main_text(), reply_markup=main_kb(), _uid=uid)
+    s = await safe(m.answer_photo, photo_src("menu"), caption=main_text(), reply_markup=main_kb(), _uid=uid)
+    if s is None:
+        log.warning("Баннер меню не отправлен, показан текст")
+        s = await safe(m.answer, main_text(), reply_markup=main_kb(), _uid=uid)
+    else:
+        remember_photo("menu", s)
     if s:
         menu_touch(uid, s.message_id)
     if arg.startswith("ev_") and arg[3:].isdigit():
@@ -1542,17 +1547,46 @@ async def launch_event(eid):
     return None
 
 
-def ann_photo(eid):
+PHOTO_ID = {}  # ключ картинки -> file_id после первой успешной загрузки
+
+
+def photo_src(key):
+    """Сначала file_id (уже загружено в Telegram), иначе бот скачивает картинку сам."""
+    return PHOTO_ID.get(key) or URLInputFile(PHOTO[key], filename=f"{key}.png", timeout=60)
+
+
+def remember_photo(key, m):
+    if m is not None and getattr(m, "photo", None) and key not in PHOTO_ID:
+        PHOTO_ID[key] = m.photo[-1].file_id
+
+
+def ann_key(eid):
     ev = one("SELECT type FROM events WHERE id=?", eid)
-    return PHOTO["quiz"] if ev["type"] == "quiz" else PHOTO["doors"]
+    return "quiz" if ev["type"] == "quiz" else "doors"
+
+
+def ann_photo(eid):
+    return PHOTO[ann_key(eid)]
 
 
 async def send_ann_pm(uid, eid, markup=None):
-    return await safe(bot.send_photo, uid, ann_photo(eid), caption=ann_text(eid), reply_markup=markup, _uid=uid)
+    key = ann_key(eid)
+    m = await safe(bot.send_photo, uid, photo_src(key), caption=ann_text(eid), reply_markup=markup, _uid=uid)
+    if m is None:  # картинка не ушла — отправляем текст, чтобы приглашение всё равно дошло
+        log.warning("Картинка %s не отправлена в ЛС %s, отправлен текст", key, uid)
+        return await send(uid, ann_text(eid), markup)
+    remember_photo(key, m)
+    return m
 
 
 async def send_ann_chat(chat_id, eid, markup=None):
-    return await safe(bot.send_photo, chat_id, ann_photo(eid), caption=ann_text(eid), reply_markup=markup)
+    key = ann_key(eid)
+    m = await safe(bot.send_photo, chat_id, photo_src(key), caption=ann_text(eid), reply_markup=markup)
+    if m is None:
+        log.warning("Картинка %s не отправлена в чат %s, отправлен текст", key, chat_id)
+        return await send_chat(chat_id, ann_text(eid), markup)
+    remember_photo(key, m)
+    return m
 
 
 async def announce_private(eid):
